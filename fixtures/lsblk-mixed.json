@@ -1,0 +1,20 @@
+{"blockdevices":[
+ {"name":"nvme0n1","path":"/dev/nvme0n1","size":512110190592,"type":"disk","rm":false,"ro":false,"tran":"nvme","model":"Internal SSD","serial":"SYS123","pttype":"gpt","children":[
+   {"name":"nvme0n1p1","path":"/dev/nvme0n1p1","size":1073741824,"type":"part","fstype":"vfat","label":"EFI","mountpoints":["/boot/efi"]},
+   {"name":"nvme0n1p2","path":"/dev/nvme0n1p2","size":511000000000,"type":"part","fstype":"ext4","label":"","mountpoints":["/","/home"]}]},
+ {"name":"sda","path":"/dev/sda","size":1000204886016,"type":"disk","rm":false,"ro":false,"tran":"sata","model":"Internal HDD","serial":"HDD9","pttype":"gpt","children":[
+   {"name":"sda1","path":"/dev/sda1","size":1000200000000,"type":"part","fstype":"ext4","label":"DATA","mountpoints":["/mnt/data"]}]},
+ {"name":"sdb","path":"/dev/sdb","size":32010928128,"type":"disk","rm":true,"ro":false,"tran":"usb","model":"USB Flash Drive","serial":"USB-SER-001","pttype":"gpt","children":[
+   {"name":"sdb1","path":"/dev/sdb1","size":32000000000,"type":"part","fstype":"vfat","label":"USB","mountpoints":["/media/user/USB"]}]},
+ {"name":"sdc","path":"/dev/sdc","size":64000000000,"type":"disk","rm":true,"ro":false,"tran":"usb","model":"Evil\u001b[31m<script>alert(1)</script>","serial":"X\"; rm -rf /","pttype":"dos","children":[
+   {"name":"sdc1","path":"/dev/sdc1","size":63900000000,"type":"part","fstype":"exfat","label":"<img src=x onerror=alert(1)>","mountpoints":[]}]},
+ {"name":"sdd","path":"/dev/sdd","size":16000000000,"type":"disk","rm":true,"ro":true,"tran":"usb","model":"Write Protected","serial":"RO1","pttype":"gpt","children":[]},
+ {"name":"sde","path":"/dev/sde","size":8000000000,"type":"disk","rm":false,"ro":false,"tran":"usb","model":"USB Enclosure (rm false)","serial":"ENC1","pttype":"gpt","children":[
+   {"name":"sde1","path":"/dev/sde1","size":7900000000,"type":"part","fstype":"ext4","label":"ENC","mountpoints":["/media/user/ENC"]}]},
+ {"name":"mmcblk0","path":"/dev/mmcblk0","size":32000000000,"type":"disk","rm":true,"ro":false,"tran":"mmc","model":"SD Card","serial":"SD1","pttype":"dos","children":[
+   {"name":"mmcblk0p1","path":"/dev/mmcblk0p1","size":31900000000,"type":"part","fstype":"vfat","label":"SD","mountpoints":[]}]},
+ {"name":"loop0","path":"/dev/loop0","size":1000000000,"type":"loop","rm":false,"ro":true,"tran":null,"model":null,"serial":null},
+ {"name":"vda","path":"/dev/vda","size":8000000000,"type":"disk","rm":false,"ro":false,"tran":"virtio","model":null,"serial":null,"children":[]},
+ {"name":"sdf","path":"/dev/sdf","size":32000000000,"type":"disk","rm":true,"ro":false,"tran":"usb","model":"Trap USB holding root","serial":"TRAP1","pttype":"gpt","children":[
+   {"name":"sdf1","path":"/dev/sdf1","size":31000000000,"type":"part","fstype":"ext4","label":"","mountpoints":["/"]}]}
+]}

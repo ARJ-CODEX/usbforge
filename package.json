@@ -1,0 +1,97 @@
+{
+  "name": "usbforge",
+  "version": "1.0.0",
+  "description": "USBForge by A.R.J: USB drive toolkit with hard safety blocklists, safe eject, formatting, bootable ISO writing with verification, and SHA-256 tools.",
+  "author": "A.R.J",
+  "homepage": "https://github.com/ARJ-CODEX/usbforge",
+  "main": "main.js",
+  "private": true,
+  "desktopName": "USBForge",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.mjs",
+    "dist:linux": "electron-builder --linux AppImage deb --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.arj.usbforge",
+    "productName": "USBForge",
+    "asar": true,
+    "directories": {
+      "output": "dist"
+    },
+    "extraResources": [
+      {
+        "from": "bin/usbforge-hash",
+        "to": "usbforge-hash"
+      }
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "core.js",
+      "index.html",
+      "style.css",
+      "app.js",
+      "guide.js",
+      "icon-192.png",
+      "icon-512.png",
+      "LICENSE",
+      "GUIDE.md"
+    ],
+    "linux": {
+      "artifactName": "USBForge-${version}-linux-${arch}.${ext}",
+      "category": "System",
+      "description": "USBForge by A.R.J: USB drive toolkit with hard safety blocklists, safe eject, FAT32/exFAT/ext4 formatting, bootable ISO writing with read-back verification, and SHA-256 tools. https://github.com/ARJ-CODEX",
+      "synopsis": "USB drive toolkit with hard safety blocklists by A.R.J.",
+      "maintainer": "A.R.J <ARJ-CODEX@users.noreply.github.com>",
+      "icon": "icon-512.png",
+      "syncDesktopName": true,
+      "desktop": {
+        "entry": {
+          "Name": "USBForge",
+          "Comment": "USB drives, safe eject, format, bootable ISO by A.R.J",
+          "Categories": "System;Utility;",
+          "Keywords": "usb;drive;format;bootable;iso;checksum;eject;ubuntu;",
+          "StartupWMClass": "USBForge"
+        }
+      },
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "deb": {
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libdrm2",
+        "libgbm1",
+        "libasound2",
+        "util-linux",
+        "udisks2",
+        "policykit-1",
+        "parted"
+      ],
+      "compression": "gz"
+    }
+  }
+}

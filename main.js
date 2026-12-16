@@ -1,0 +1,641 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const core = require('./core');
+
+/* Simulation mode: fixture device lists and/or explicit simulate flag.
+   In simulation mode destructive steps are NEVER executed; they are played
+   back as timed progress. A fixture list always forces simulation, so a
+   fake device can never be confused with a real device node. */
+const FIXTURE = process.env.USBFORGE_FIXTURE || '';
+const SIMULATE = !!FIXTURE || process.env.USBFORGE_SIMULATE === '1';
+const PLAN_TTL_MS = SIMULATE && process.env.USBFORGE_PLAN_TTL_MS
+  ? Math.max(500, Number(process.env.USBFORGE_PLAN_TTL_MS) || 120000)
+  : 120000;
+
+const children = new Set();
+const plans = new Map();
+const inspectedIsos = new Map();
+let win = null;
+let activeJob = null; // { id, child, cancelled }
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function sendProgress(data) {
+  if (win && !win.isDestroyed()) win.webContents.send('uf:progress', data);
+}
+
+/* ---------- tool discovery (fail closed when missing) ---------- */
+const toolCache = new Map();
+function findTool(name) {
+  if (toolCache.has(name)) return toolCache.get(name);
+  const dirs = [...(process.env.PATH || '').split(':').filter(Boolean),
+    '/usr/sbin', '/sbin', '/usr/local/sbin', '/usr/bin', '/bin'];
+  let found = null;
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
+    try { fs.accessSync(candidate, fs.constants.X_OK); found = candidate; break; } catch {}
+  }
+  toolCache.set(name, found);
+  return found;
+}
+function toolsStatus() {
+  const names = ['lsblk', 'udisksctl', 'pkexec', 'wipefs', 'parted', 'dd',
+    'mkfs.vfat', 'mkfs.exfat', 'mkfs.ext4'];
+  const out = {};
+  for (const n of names) out[n] = !!findTool(n);
+  return out;
+}
+function missingTools(action, filesystem) {
+  return core.requiredTools(action, filesystem).filter(t => !findTool(t));
+}
+
+/* ---------- process running ---------- */
+function run(argv, { timeoutMs = 30000, onStderr = null, hashStdoutLimit = 0 } = {}) {
+  return new Promise(resolve => {
+    const exe = findTool(argv[0]) || argv[0];
+    let out = '', err = '', done = false;
+    let child;
+    try { child = spawn(exe, argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { return resolve({ code: -1, out, err: String(e) }); }
+    children.add(child);
+    if (activeJob) activeJob.child = child;
+    const hasher = hashStdoutLimit > 0 ? crypto.createHash('sha256') : null;
+    let hashed = 0;
+    const timer = timeoutMs > 0 ? setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs) : null;
+    child.stdout.on('data', d => {
+      if (hasher) {
+        if (hashed < hashStdoutLimit) {
+          const take = Math.min(d.length, hashStdoutLimit - hashed);
+          hasher.update(d.subarray(0, take));
+          hashed += take;
+          sendProgress({ phase: 'verify', bytesDone: hashed, bytesTotal: hashStdoutLimit,
+            percent: Math.round(1000 * hashed / hashStdoutLimit) / 10,
+            message: 'Verifying written image…' });
+        }
+      } else if (out.length < 4_000_000) out += d;
+    });
+    child.stderr.on('data', d => {
+      const text = d.toString();
+      if (err.length < 400_000) err += text;
+      if (onStderr) onStderr(text);
+    });
+    child.on('error', e => finish(-1, String(e)));
+    child.on('close', code => finish(code == null ? -1 : code));
+    function finish(code, e) {
+      if (done) return; done = true;
+      if (timer) clearTimeout(timer);
+      children.delete(child);
+      if (activeJob && activeJob.child === child) activeJob.child = null;
+      resolve({ code, out, err: e || err,
+        stdoutHash: hasher ? hasher.digest('hex') : null, hashedBytes: hashed });
+    }
+  });
+}
+
+/* ---------- device listing ---------- */
+async function listDevices() {
+  let text;
+  if (FIXTURE) {
+    text = await fsp.readFile(FIXTURE, 'utf8');
+  } else {
+    if (!findTool('lsblk')) {
+      throw new Error('lsblk was not found. USBForge cannot list devices safely without it.');
+    }
+    const r = await run(['lsblk', '-J', '-b', '-o',
+      'NAME,PATH,SIZE,TYPE,RM,RO,TRAN,MODEL,SERIAL,VENDOR,PTTYPE,FSTYPE,LABEL,MOUNTPOINTS'], { timeoutMs: 20000 });
+    if (r.code !== 0) throw new Error('lsblk failed. No devices can be shown safely.');
+    text = r.out;
+  }
+  let mounts = [];
+  if (process.env.USBFORGE_FIXTURE_MOUNTS) {
+    mounts = core.parseProcMounts(await fsp.readFile(process.env.USBFORGE_FIXTURE_MOUNTS, 'utf8'));
+  } else if (!FIXTURE) {
+    mounts = core.parseProcMounts(await fsp.readFile('/proc/mounts', 'utf8').catch(() => ''));
+  }
+  const devices = core.classifyDevices(core.parseLsblk(text), mounts);
+  // Filesystem usage for mounted partitions (read-only information).
+  for (const dev of devices) {
+    for (const part of dev.partitions) {
+      part.usage = null;
+      const mount = (part.mountpoints || [])[0];
+      if (mount && mount !== '[SWAP]' && !SIMULATE) {
+        try {
+          const st = await fsp.statfs(mount);
+          const total = st.blocks * st.bsize;
+          const free = st.bavail * st.bsize;
+          if (total > 0) part.usage = { total, used: total - free };
+        } catch {}
+      }
+    }
+    dev.health = core.healthNotes(dev);
+  }
+  return { devices, simulate: SIMULATE, tools: toolsStatus() };
+}
+async function requireEligibleDevice(devicePath) {
+  if (!core.isDevicePath(devicePath)) throw new Error('Invalid device path.');
+  const { devices } = await listDevices();
+  const dev = devices.find(d => d.path === devicePath);
+  if (!dev) throw new Error('That device is no longer present. Refresh the device list.');
+  if (!dev.eligible) {
+    throw new Error(`Blocked for safety: ${dev.blockReasons.join(' ')}`);
+  }
+  return dev;
+}
+
+/* ---------- hashing (Rust helper with Node fallback) ---------- */
+function hashHelperPath() {
+  const packaged = process.resourcesPath && path.join(process.resourcesPath, 'usbforge-hash');
+  if (packaged && fs.existsSync(packaged)) return packaged;
+  const local = path.join(__dirname, 'bin', 'usbforge-hash');
+  return fs.existsSync(local) ? local : null;
+}
+async function hashFile(filePath, phase = 'checksum') {
+  const st = await fsp.stat(filePath);
+  if (!st.isFile()) throw new Error('That path is not a regular file.');
+  const started = Date.now();
+  const bin = hashHelperPath();
+  if (bin) {
+    let lastSent = 0;
+    const r = await run([bin, 'sha256', filePath], {
+      timeoutMs: 0,
+      onStderr: text => {
+        const m = text.match(/PROGRESS (\d+) (\d+)/g);
+        if (!m) return;
+        const last = m[m.length - 1].match(/PROGRESS (\d+) (\d+)/);
+        const doneBytes = Number(last[1]), total = Number(last[2]) || st.size;
+        if (Date.now() - lastSent > 120 || doneBytes >= total) {
+          lastSent = Date.now();
+          sendProgress({ phase, bytesDone: doneBytes, bytesTotal: total,
+            percent: total ? Math.round(1000 * doneBytes / total) / 10 : 100,
+            message: 'Computing SHA-256…' });
+        }
+      },
+    });
+    if (activeJob && activeJob.cancelled) throw new Error('Cancelled.');
+    const m = r.out.trim().match(/^([0-9a-f]{64})\s+(\d+)$/);
+    if (r.code === 0 && m && Number(m[2]) === st.size) {
+      return { sha256: m[1], size: st.size, engine: 'Rust helper', ms: Date.now() - started };
+    }
+    // Fall through to Node implementation if the helper failed.
+  }
+  const hash = crypto.createHash('sha256');
+  let doneBytes = 0, lastSent = 0;
+  const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+  if (activeJob) activeJob.stream = stream;
+  for await (const chunk of stream) {
+    if (activeJob && activeJob.cancelled) { stream.destroy(); throw new Error('Cancelled.'); }
+    hash.update(chunk);
+    doneBytes += chunk.length;
+    if (Date.now() - lastSent > 120 || doneBytes >= st.size) {
+      lastSent = Date.now();
+      sendProgress({ phase, bytesDone: doneBytes, bytesTotal: st.size,
+        percent: st.size ? Math.round(1000 * doneBytes / st.size) / 10 : 100,
+        message: 'Computing SHA-256…' });
+    }
+  }
+  return { sha256: hash.digest('hex'), size: st.size, engine: 'Node fallback', ms: Date.now() - started };
+}
+
+/* ---------- plans ---------- */
+function prunePlans() {
+  const now = Date.now();
+  for (const [id, plan] of plans) if (plan.expires < now) plans.delete(id);
+}
+async function createPlan(payload) {
+  prunePlans();
+  const action = String(payload.action || '');
+  if (!['format', 'bootable'].includes(action)) throw new Error('Invalid action.');
+  const dev = await requireEligibleDevice(String(payload.devicePath || ''));
+  let steps, params = {}, warnings = [];
+  if (action === 'format') {
+    const filesystem = String(payload.filesystem || '');
+    const labelCheck = core.validateLabel(filesystem, String(payload.label || ''));
+    if (!labelCheck.ok) throw new Error(labelCheck.error);
+    params = { filesystem, label: labelCheck.label };
+    steps = core.buildFormatSteps(dev, filesystem, labelCheck.label);
+  } else {
+    const isoPath = String(payload.isoPath || '');
+    const inspected = inspectedIsos.get(isoPath);
+    if (!inspected) throw new Error('Inspect the ISO image first so its SHA-256 is known.');
+    const st = await fsp.stat(isoPath).catch(() => null);
+    if (!st || !st.isFile() || st.size !== inspected.size || st.mtimeMs !== inspected.mtimeMs) {
+      inspectedIsos.delete(isoPath);
+      throw new Error('The ISO file changed since inspection. Inspect it again.');
+    }
+    if (inspected.size > dev.sizeBytes) {
+      throw new Error(`The ISO (${core.formatBytes(inspected.size)}) is larger than the device (${core.formatBytes(dev.sizeBytes)}).`);
+    }
+    const expected = String(payload.expectedSha256 || '').trim();
+    if (expected) {
+      if (!core.isSha256Hex(expected)) throw new Error('The expected SHA-256 is not a valid 64-character hex value.');
+      if (!core.checksumsEqual(expected, inspected.sha256)) {
+        throw new Error('The ISO SHA-256 does not match the expected value. Refusing to write an unverified image.');
+      }
+    } else {
+      warnings.push('No expected SHA-256 was provided. The image hash is shown for manual comparison with the publisher value.');
+    }
+    if (!inspected.isIso9660) warnings.push('This file does not contain an ISO 9660 signature. It may not be a bootable ISO image.');
+    if (!inspected.hasBootSignature) warnings.push('No MBR boot signature was found. The written drive may not boot on legacy BIOS systems.');
+    params = { isoPath, isoSize: inspected.size, isoSha256: inspected.sha256 };
+    steps = core.buildBootableSteps(dev, isoPath);
+  }
+  const missing = missingTools(action, params.filesystem);
+  if (missing.length && !SIMULATE) {
+    throw new Error(`Required tools are missing: ${missing.join(', ')}. Install them and try again. USBForge will not improvise.`);
+  }
+  if (missing.length) warnings.push(`Simulation only: required tools missing on this system (${missing.join(', ')}).`);
+  const id = crypto.randomBytes(24).toString('hex');
+  const plan = {
+    id, action, params, steps,
+    device: { path: dev.path, name: dev.name, model: dev.model, serial: dev.serial,
+      sizeBytes: dev.sizeBytes, transport: dev.transport },
+    expires: Date.now() + PLAN_TTL_MS,
+  };
+  plans.set(id, plan);
+  return {
+    planId: id, action, simulated: SIMULATE, expiresAt: plan.expires,
+    device: plan.device, params,
+    steps: steps.map(s => ({ kind: s.kind, description: s.description,
+      preview: core.previewCommand(s.argv) })),
+    warnings,
+  };
+}
+
+async function simulateSteps(plan) {
+  for (const step of plan.steps) {
+    if (activeJob.cancelled) throw new Error('Cancelled.');
+    sendProgress({ phase: step.kind, percent: 0, message: `[Simulation] ${step.description}` });
+    const ticks = step.kind === 'write' ? 24 : step.kind === 'verify' ? 10 : 4;
+    for (let i = 1; i <= ticks; i++) {
+      await sleep(100);
+      if (activeJob.cancelled) throw new Error('Cancelled.');
+      sendProgress({ phase: step.kind, percent: Math.round(100 * i / ticks),
+        message: `[Simulation] ${step.description}` });
+    }
+  }
+  return { ok: true, simulated: true,
+    message: plan.action === 'format'
+      ? `[Simulation] ${plan.device.path} would now be ${plan.params.filesystem.toUpperCase()} labeled "${plan.params.label}". No device was touched.`
+      : `[Simulation] ISO would now be written to ${plan.device.path} and verified. No device was touched.` };
+}
+
+async function executeRealSteps(plan) {
+  for (const step of plan.steps) {
+    if (activeJob.cancelled) throw new Error('Cancelled.');
+    sendProgress({ phase: step.kind, percent: 0, message: step.description });
+    if (step.kind === 'verify' && plan.action === 'bootable') {
+      const blocks = Math.ceil(plan.params.isoSize / (4 * 1024 * 1024));
+      const argv = [...step.argv, `count=${blocks}`];
+      const r = await run(argv, { timeoutMs: 0, hashStdoutLimit: plan.params.isoSize });
+      if (activeJob.cancelled) throw new Error('Cancelled.');
+      if (r.code !== 0) throw new Error('Verification read-back failed. The drive contents are not trusted.');
+      if (r.hashedBytes !== plan.params.isoSize || !core.checksumsEqual(r.stdoutHash, plan.params.isoSha256)) {
+        throw new Error('Verification failed: the data read back does not match the ISO SHA-256. Do not use this drive.');
+      }
+      sendProgress({ phase: 'verify', percent: 100, message: 'Verification passed: read-back SHA-256 matches the ISO.' });
+      continue;
+    }
+    if (step.kind === 'verify' && plan.action === 'format') {
+      await sleep(600);
+      const { devices } = await listDevices();
+      const dev = devices.find(d => d.path === plan.device.path);
+      const part = dev && dev.partitions[0];
+      const expectedFs = core.expectedFstype(plan.params.filesystem);
+      if (!part || part.fstype !== expectedFs) {
+        throw new Error(`Format verification failed: expected a ${expectedFs} filesystem on the first partition.`);
+      }
+      if (part.label && part.label.toLowerCase() !== plan.params.label.toLowerCase()) {
+        throw new Error(`Format verification failed: label is "${part.label}", expected "${plan.params.label}".`);
+      }
+      sendProgress({ phase: 'verify', percent: 100, message: 'Verification passed: filesystem and label are correct.' });
+      continue;
+    }
+    const isWrite = step.kind === 'write';
+    const r = await run(step.argv, {
+      timeoutMs: isWrite ? 0 : 180000,
+      onStderr: isWrite ? text => {
+        const p = core.parseDdProgress(text);
+        if (p && plan.params.isoSize) {
+          sendProgress({ phase: 'write', bytesDone: p.bytes, bytesTotal: plan.params.isoSize,
+            percent: Math.min(100, Math.round(1000 * p.bytes / plan.params.isoSize) / 10),
+            message: 'Writing ISO image…' });
+        }
+      } : null,
+    });
+    if (activeJob.cancelled) throw new Error('Cancelled. The device may be partially written and should be reformatted before use.');
+    if (r.code !== 0) {
+      const detail = (r.err || '').trim().split('\n').filter(Boolean).slice(-2).join(' ');
+      if (step.argv[0] === 'pkexec' && (r.code === 126 || r.code === 127)) {
+        throw new Error('Administrator approval was cancelled or denied. Nothing further was done.');
+      }
+      if (step.kind === 'unmount') {
+        throw new Error(`Could not unmount (${detail || 'device busy'}). Close files using the drive and try again.`);
+      }
+      throw new Error(`${step.description} failed${detail ? `: ${detail}` : ''}.`);
+    }
+    if (step.kind === 'partition') {
+      const part = core.partitionPath(plan.device.path, 1);
+      let appeared = false;
+      for (let i = 0; i < 25 && !appeared; i++) {
+        await sleep(200);
+        appeared = fs.existsSync(part);
+      }
+      if (!appeared) throw new Error(`Partition ${part} did not appear after partitioning. Replug the drive and check it before retrying.`);
+    }
+    sendProgress({ phase: step.kind, percent: 100, message: `${step.description} — done` });
+  }
+  return { ok: true, simulated: false,
+    message: plan.action === 'format'
+      ? `${plan.device.path} is now ${plan.params.filesystem.toUpperCase()} labeled "${plan.params.label}".`
+      : `Bootable USB created on ${plan.device.path} and verified against the ISO SHA-256.` };
+}
+
+async function executePlan(payload) {
+  if (activeJob) throw new Error('Another operation is already running.');
+  const planId = String(payload.planId || '');
+  const plan = plans.get(planId);
+  plans.delete(planId); // single-use: consumed even if validation fails below
+  if (!plan) throw new Error('This plan is no longer valid. Create a new plan.');
+  if (plan.expires < Date.now()) throw new Error('This plan expired. Review the device again and create a new plan.');
+  if (payload.acknowledged !== true) {
+    throw new Error('Confirm that you understand all data on the device will be erased.');
+  }
+  if (String(payload.typedName || '').trim() !== core.deviceName(plan.device.path)) {
+    throw new Error(`Type the device name "${core.deviceName(plan.device.path)}" exactly to confirm.`);
+  }
+  // Re-validate against a fresh device list at execution time.
+  const dev = await requireEligibleDevice(plan.device.path);
+  if (!core.sameDeviceIdentity(plan.device, dev)) {
+    throw new Error('The device identity changed since the plan was created (different serial, model, or size). Refusing to continue.');
+  }
+  if (!SIMULATE) {
+    const missing = missingTools(plan.action, plan.params.filesystem);
+    if (missing.length) throw new Error(`Required tools are missing: ${missing.join(', ')}.`);
+  }
+  activeJob = { id: planId, child: null, cancelled: false };
+  try {
+    return SIMULATE ? await simulateSteps(plan) : await executeRealSteps(plan);
+  } finally {
+    activeJob = null;
+  }
+}
+
+/* ---------- eject / unmount ---------- */
+async function ejectDevice(payload, powerOff) {
+  if (activeJob) throw new Error('Another operation is already running.');
+  const dev = await requireEligibleDevice(String(payload.devicePath || ''));
+  if (SIMULATE) {
+    return { ok: true, simulated: true,
+      message: `[Simulation] ${dev.path} would be ${powerOff ? 'ejected' : 'unmounted'}. No device was touched.` };
+  }
+  if (!findTool('udisksctl')) throw new Error('udisksctl was not found. Eject is unavailable.');
+  activeJob = { id: 'eject', child: null, cancelled: false };
+  try {
+    for (const part of dev.partitions) {
+      if ((part.mountpoints || []).length && core.isPartitionPath(part.path)) {
+        const r = await run(['udisksctl', 'unmount', '-b', part.path], { timeoutMs: 60000 });
+        if (r.code !== 0) {
+          throw new Error(`Could not unmount ${part.path}. Close files using the drive and try again.`);
+        }
+      }
+    }
+    if (powerOff) {
+      const r = await run(['udisksctl', 'power-off', '-b', dev.path], { timeoutMs: 60000 });
+      if (r.code !== 0) {
+        return { ok: true, simulated: false,
+          message: `${dev.path} is unmounted, but power-off is not supported for this device. It is safe to remove.` };
+      }
+      return { ok: true, simulated: false, message: `${dev.path} ejected. It is safe to remove.` };
+    }
+    return { ok: true, simulated: false, message: `${dev.path} unmounted.` };
+  } finally {
+    activeJob = null;
+  }
+}
+
+/* ---------- IPC ---------- */
+function guard(event) {
+  const frame = event.senderFrame;
+  if (!frame || !String(frame.url || '').startsWith('file://')) throw new Error('Blocked sender');
+}
+function handle(channel, fn) {
+  ipcMain.handle(channel, async (event, payload) => { guard(event); return fn(payload || {}); });
+}
+handle('uf:meta', () => ({ version: app.getVersion(), simulate: SIMULATE, tools: toolsStatus() }));
+handle('uf:list-devices', () => listDevices());
+handle('uf:create-plan', p => createPlan(p));
+handle('uf:execute-plan', p => executePlan(p));
+handle('uf:eject', p => ejectDevice(p, true));
+handle('uf:unmount', p => ejectDevice(p, false));
+handle('uf:cancel', () => {
+  if (!activeJob) return { ok: true, message: 'Nothing is running.' };
+  activeJob.cancelled = true;
+  if (activeJob.child) {
+    try { activeJob.child.kill('SIGTERM'); } catch {}
+    const child = activeJob.child;
+    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000).unref();
+  }
+  if (activeJob.stream) { try { activeJob.stream.destroy(); } catch {} }
+  return { ok: true, message: 'Cancellation requested.' };
+});
+handle('uf:pick-file', async ({ kind }) => {
+  const filters = kind === 'iso'
+    ? [{ name: 'ISO images', extensions: ['iso'] }]
+    : [{ name: 'All files', extensions: ['*'] }];
+  const result = await dialog.showOpenDialog(win, {
+    title: kind === 'iso' ? 'Choose an ISO image' : 'Choose a file',
+    properties: ['openFile'], filters,
+  });
+  if (result.canceled || !result.filePaths.length) return { path: null };
+  return { path: result.filePaths[0] };
+});
+handle('uf:inspect-iso', async ({ isoPath }) => {
+  if (activeJob) throw new Error('Another operation is already running.');
+  const p = String(isoPath || '');
+  if (!path.isAbsolute(p) || !/\.iso$/i.test(p)) throw new Error('Choose an .iso image file.');
+  const st = await fsp.stat(p).catch(() => null);
+  if (!st || !st.isFile() || st.size === 0) throw new Error('That ISO file is missing or empty.');
+  const fh = await fsp.open(p, 'r');
+  let headerInfo;
+  try {
+    const buf = Buffer.alloc(Math.min(40000, st.size));
+    await fh.read(buf, 0, buf.length, 0);
+    headerInfo = core.isoHeaderInfo(buf);
+  } finally { await fh.close(); }
+  activeJob = { id: 'inspect', child: null, cancelled: false };
+  try {
+    const hashed = await hashFile(p, 'iso-hash');
+    const info = { path: p, size: st.size, mtimeMs: st.mtimeMs,
+      sha256: hashed.sha256, engine: hashed.engine, ...headerInfo };
+    inspectedIsos.set(p, info);
+    return info;
+  } finally { activeJob = null; }
+});
+handle('uf:hash-file', async ({ filePath }) => {
+  if (activeJob) throw new Error('Another operation is already running.');
+  const p = String(filePath || '');
+  if (!path.isAbsolute(p)) throw new Error('Choose a file first.');
+  activeJob = { id: 'hash', child: null, cancelled: false };
+  try {
+    const hashed = await hashFile(p, 'checksum');
+    return { path: p, ...hashed };
+  } finally { activeJob = null; }
+});
+
+/* ---------- window / smoke ---------- */
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1180, height: 800, minWidth: 860, minHeight: 560,
+    backgroundColor: '#0a0a0c', title: 'USBForge',
+    icon: path.join(__dirname, 'icon-512.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
+    },
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', e => e.preventDefault());
+  win.loadFile(path.join(__dirname, 'index.html'));
+  if (process.argv.includes('--smoke')) runSmoke();
+}
+async function runSmoke() {
+  const js = code => win.webContents.executeJavaScript(code);
+  const waitFor = async (expr, timeout = 30000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (await js(`!!(${expr})`)) return true;
+      await sleep(300);
+    }
+    return false;
+  };
+  win.webContents.once('did-finish-load', async () => {
+    try {
+      await waitFor(`document.querySelector('#deviceList')`);
+      await sleep(900);
+      const probe = await js(`({title:document.title,
+        overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth,
+        views:document.querySelectorAll('.nav-item').length,
+        scripts:document.querySelectorAll('script').length,
+        simulateBanner:!document.querySelector('#simulateBanner').hidden})`);
+      console.log('SMOKE ' + JSON.stringify(probe));
+      const shot = await win.webContents.capturePage();
+      await fsp.writeFile(path.join(app.isPackaged ? os.tmpdir() : path.join(__dirname, 'docs'),
+        'screenshot.png'), shot.toPNG()).catch(() => {});
+      if (SIMULATE) {
+        const results = {};
+        const clickView = async view => {
+          await js(`document.querySelector('[data-view="${view}"]').click()`);
+          await sleep(700);
+        };
+        results.deviceCards = await js(`document.querySelectorAll('.device-card').length`);
+        results.eligibleButtons = await js(
+          `document.querySelectorAll('[data-action="format"]:not([disabled])').length`);
+        results.hostileEscaped = await js(
+          `document.querySelectorAll('#content script, #content img[src="x"]').length === 0`);
+        // Format flow through the real UI (simulated execution).
+        await js(`document.querySelector('[data-device="/dev/sdb"][data-action="format"]').click()`);
+        await sleep(600);
+        await js(`{const i=document.querySelector('#fmtLabel'); i.value='TEST USB';
+          i.dispatchEvent(new Event('input'));}`);
+        await js(`document.querySelector('#fmtPlanBtn').click()`);
+        results.planShown = await waitFor(`document.querySelector('#planPreview')`, 10000);
+        results.previewHasPkexec = await js(
+          `document.querySelector('#planPreview').textContent.includes('pkexec mkfs.vfat')`);
+        await js(`{const i=document.querySelector('#confirmName'); i.value='sdb';
+          i.dispatchEvent(new Event('input'));
+          const c=document.querySelector('#confirmAck'); c.checked=true;
+          c.dispatchEvent(new Event('change'));}`);
+        await js(`document.querySelector('#executeBtn').click()`);
+        results.formatSimulated = await waitFor(
+          `document.querySelector('#resultBox') && document.querySelector('#resultBox').textContent.includes('[Simulation]')`, 20000);
+        // Plan token rules via the API: wrong name consumes, replay rejected, expiry.
+        results.tokenRules = await js(`(async () => {
+          const out = {};
+          const p1 = await window.usbForge.createPlan({action:'format',devicePath:'/dev/sdb',filesystem:'ext4',label:'data'});
+          try { await window.usbForge.executePlan({planId:p1.planId,typedName:'sda',acknowledged:true}); out.wrongName='accepted'; }
+          catch (e) { out.wrongName='rejected'; }
+          try { await window.usbForge.executePlan({planId:p1.planId,typedName:'sdb',acknowledged:true}); out.replay='accepted'; }
+          catch (e) { out.replay='rejected'; }
+          const p2 = await window.usbForge.createPlan({action:'format',devicePath:'/dev/nvme0n1',filesystem:'ext4',label:'x'})
+            .then(() => 'accepted').catch(() => 'rejected');
+          out.systemDiskPlan = p2;
+          return out;
+        })()`);
+        if (process.env.USBFORGE_PLAN_TTL_MS) {
+          results.expiry = await js(`(async () => {
+            const plan = await window.usbForge.createPlan({action:'format',
+              devicePath:'/dev/sdb', filesystem:'fat32', label:'USB'});
+            await new Promise(r => setTimeout(r, ${PLAN_TTL_MS + 400}));
+            return window.usbForge.executePlan({planId:plan.planId, typedName:'sdb',
+              acknowledged:true}).then(() => 'accepted').catch(() => 'rejected');
+          })()`);
+        }
+        results.tokenRulesExtra = await js(`(async () => {
+          const out = {};
+          const plan = await window.usbForge.createPlan({action:'format',
+            devicePath:'/dev/sdb', filesystem:'fat32', label:'USB'});
+          try {
+            await window.usbForge.executePlan({planId:plan.planId, typedName:'sdb',
+              acknowledged:false});
+            out.noAck = 'accepted';
+          } catch (e) { out.noAck = 'rejected'; }
+          return out;
+        })()`);
+        // Cancel a simulated bootable write.
+        const isoPath = process.env.USBFORGE_SMOKE_ISO || '';
+        if (isoPath) {
+          results.iso = await js(`(async () => {
+            const info = await window.usbForge.inspectIso(${JSON.stringify(isoPath)});
+            const hashed = await window.usbForge.hashFile(${JSON.stringify(isoPath)});
+            return { sha256: info.sha256, match: info.sha256 === hashed.sha256,
+              isIso9660: info.isIso9660, engine: info.engine };
+          })()`);
+          results.cancel = await js(`(async () => {
+            const plan = await window.usbForge.createPlan({action:'bootable',
+              devicePath:'/dev/sdb', isoPath:${JSON.stringify(isoPath)}});
+            const running = window.usbForge.executePlan({planId:plan.planId,
+              typedName:'sdb', acknowledged:true})
+              .then(() => 'completed').catch(e => String(e.message || e));
+            await new Promise(r => setTimeout(r, 900));
+            await window.usbForge.cancel();
+            return running;
+          })()`);
+          results.eject = await js(
+            `window.usbForge.eject('/dev/sdb').then(r => r.message)`);
+          results.ejectSystem = await js(
+            `window.usbForge.eject('/dev/nvme0n1').then(() => 'accepted').catch(() => 'rejected')`);
+        }
+        // Remaining views + reduced motion + overflow.
+        for (const v of ['bootable', 'checksum', 'guide', 'support', 'devices']) await clickView(v);
+        await js(`{const c=document.querySelector('#reduceMotion'); c.checked=true;
+          c.dispatchEvent(new Event('change'));}`);
+        results.reducedMotion = await js(`document.body.classList.contains('reduced-motion')`);
+        results.overflow = await js(
+          `document.documentElement.scrollWidth>document.documentElement.clientWidth`);
+        const shot2 = await win.webContents.capturePage();
+        await fsp.writeFile(path.join(app.isPackaged ? os.tmpdir() : path.join(__dirname, 'docs'),
+          'screenshot-simulate.png'), shot2.toPNG()).catch(() => {});
+        console.log('SIMULATE ' + JSON.stringify(results));
+      }
+    } catch (e) { console.error('SMOKE-FAIL ' + e.message); }
+    app.quit();
+  });
+}
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+else {
+  app.on('second-instance', () => {
+    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  });
+  app.whenReady().then(createWindow);
+  app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', () => {
+    if (activeJob) activeJob.cancelled = true;
+    for (const c of children) { try { c.kill('SIGTERM'); } catch {} }
+  });
+}
