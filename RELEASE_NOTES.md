@@ -1,3 +1,19 @@
+# USBForge 1.0.1
+
+Back-law release by A.R.J. Native Linux desktop application: AppImage and
+.deb (x64), unsigned; verify downloads against SHA256SUMS.
+
+- Closing the window now asks Stay / Exit first, with stronger wording when
+  unsaved changes or a running operation would be lost.
+- Internal Back/navigation is immediate unless unsaved data or a running
+  operation is at stake, then it asks with clear Keep/Discard options.
+- A confirmed exit runs cleanup and waits for helper processes to end, so
+  no zombie or orphaned processes remain. Saved data and settings are
+  preserved.
+- Similar-bug audit hardening: helper processes run in their own process group and are group-killed on cancel/timeout/exit (no pipe-holding grandchild can hang or outlive a job), the single job slot is claimed before any await so concurrent operations cannot overwrite each other, ISO/checksum paths are realpath-resolved and refused under /proc, /sys and /dev, post-format verification checks every partition and requires the label, and a CSP-blocked inline style was replaced with a stylesheet class.
+
+---
+
 # USBForge 1.0.0
 
 USB drive toolkit for Ubuntu and Linux by A.R.J.

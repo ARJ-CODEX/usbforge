@@ -58,7 +58,7 @@ host (standard on Ubuntu desktop installs), plus `mkfs.vfat` (dosfstools),
 
 ## Honest limits
 
-Version 1.0.0 was developed and heavy-tested with simulated device lists,
+Version 1.0.1 was developed and heavy-tested with simulated device lists,
 mocked eject, generated ISO images, and file-level write/verify tests. The
 real-device format and bootable-write paths are gated behind the full
 confirmation flow but still need one careful test on a real spare USB drive
@@ -69,3 +69,19 @@ not read SMART data because most USB bridges do not expose it reliably.
 ## License
 
 Proprietary A.R.J license. See `LICENSE`. By A.R.J.
+
+## Version 1.0.1 — closing and unsaved changes
+
+Closing the USBForge window always asks **Stay** or **Exit** first, so the
+app never closes by accident from its main screen. The question is
+stronger when there are unsaved changes or work is running, and choosing
+Stay leaves everything untouched. Internal Back/navigation is immediate
+unless unsaved data or a running operation would be lost. Leaving a form or prepared plan asks whether to discard it or keep editing. While a USB operation is running, navigation asks whether to stay with the progress and Cancel button or cancel the operation and leave.
+After you confirm Exit, USBForge stops its own helper processes and waits
+for cleanup, so no zombie or orphaned processes are left behind. Saved
+data and settings are preserved.
+
+Download USBForge 1.0.1 (AppImage or .deb, Linux x86_64, unsigned) from
+the official releases page:
+https://github.com/ARJ-CODEX/usbforge/releases — verify your download
+against the published `SHA256SUMS` before installing.

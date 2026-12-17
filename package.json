@@ -1,6 +1,6 @@
 {
   "name": "usbforge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "USBForge by A.R.J: USB drive toolkit with hard safety blocklists, safe eject, formatting, bootable ISO writing with verification, and SHA-256 tools.",
   "author": "A.R.J",
   "homepage": "https://github.com/ARJ-CODEX/usbforge",
@@ -31,6 +31,7 @@
     ],
     "files": [
       "main.js",
+      "back-law.js",
       "preload.js",
       "core.js",
       "index.html",

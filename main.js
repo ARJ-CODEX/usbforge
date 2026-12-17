@@ -1,11 +1,11 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { installBackLaw, killChildrenAndWait, waitUntil, killProcessGroup, runProcess } = require('./back-law');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
 const core = require('./core');
 
 /* Simulation mode: fixture device lists and/or explicit simulate flag.
@@ -33,7 +33,7 @@ function sendProgress(data) {
 const toolCache = new Map();
 function findTool(name) {
   if (toolCache.has(name)) return toolCache.get(name);
-  const dirs = [...(process.env.PATH || '').split(':').filter(Boolean),
+  const dirs = [...(process.env.PATH || '').split(':').filter(d => path.isAbsolute(d)),
     '/usr/sbin', '/sbin', '/usr/local/sbin', '/usr/bin', '/bin'];
   let found = null;
   for (const dir of dirs) {
@@ -55,47 +55,65 @@ function missingTools(action, filesystem) {
 }
 
 /* ---------- process running ---------- */
-function run(argv, { timeoutMs = 30000, onStderr = null, hashStdoutLimit = 0 } = {}) {
-  return new Promise(resolve => {
-    const exe = findTool(argv[0]) || argv[0];
-    let out = '', err = '', done = false;
-    let child;
-    try { child = spawn(exe, argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch (e) { return resolve({ code: -1, out, err: String(e) }); }
-    children.add(child);
-    if (activeJob) activeJob.child = child;
-    const hasher = hashStdoutLimit > 0 ? crypto.createHash('sha256') : null;
-    let hashed = 0;
-    const timer = timeoutMs > 0 ? setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs) : null;
-    child.stdout.on('data', d => {
-      if (hasher) {
-        if (hashed < hashStdoutLimit) {
-          const take = Math.min(d.length, hashStdoutLimit - hashed);
-          hasher.update(d.subarray(0, take));
-          hashed += take;
-          sendProgress({ phase: 'verify', bytesDone: hashed, bytesTotal: hashStdoutLimit,
-            percent: Math.round(1000 * hashed / hashStdoutLimit) / 10,
-            message: 'Verifying written image…' });
-        }
-      } else if (out.length < 4_000_000) out += d;
-    });
-    child.stderr.on('data', d => {
-      const text = d.toString();
-      if (err.length < 400_000) err += text;
-      if (onStderr) onStderr(text);
-    });
-    child.on('error', e => finish(-1, String(e)));
-    child.on('close', code => finish(code == null ? -1 : code));
-    function finish(code, e) {
-      if (done) return; done = true;
-      if (timer) clearTimeout(timer);
-      children.delete(child);
-      if (activeJob && activeJob.child === child) activeJob.child = null;
-      resolve({ code, out, err: e || err,
-        stdoutHash: hasher ? hasher.digest('hex') : null, hashedBytes: hashed });
-    }
-  });
+function run(argv, { timeoutMs = 30000, onStderr = null, hashStdoutLimit = 0, trackJob = false } = {}) {
+  const exe = findTool(argv[0]) || (path.isAbsolute(argv[0]) ? argv[0] : null);
+  if (!exe) return Promise.resolve({ code: -1, out: '', err: argv[0] + ' was not found.',
+    stdoutHash: null, hashedBytes: 0 });
+  const hasher = hashStdoutLimit > 0 ? crypto.createHash('sha256') : null;
+  let hashed = 0;
+  /* runProcess settles on exit (not only close), group-kills pipe-holding
+     grandchildren, and escalates timeouts to the whole process group, so
+     pkexec/dd children can neither hang the job nor be orphaned. A
+     timeoutMs of 0 is reserved for user-cancellable long writes/hashes;
+     cancellation and exit still group-kill them. */
+  return runProcess(exe, argv.slice(1), {
+    timeoutMs, onStderr,
+    /* Only a run owned by the claimed job may record itself as the job's
+       child. A concurrent read-only listing (lsblk) must never overwrite
+       that record, or Cancel would kill the listing and orphan the write. */
+    onSpawn: child => { children.add(child);
+      if (trackJob && activeJob) activeJob.child = child; },
+    onSettle: child => { children.delete(child);
+      if (activeJob && activeJob.child === child) activeJob.child = null; },
+    onStdout: hasher ? d => {
+      if (hashed < hashStdoutLimit) {
+        const take = Math.min(d.length, hashStdoutLimit - hashed);
+        hasher.update(d.subarray(0, take));
+        hashed += take;
+        sendProgress({ phase: 'verify', bytesDone: hashed, bytesTotal: hashStdoutLimit,
+          percent: Math.round(1000 * hashed / hashStdoutLimit) / 10,
+          message: 'Verifying written image…' });
+      }
+    } : null,
+  }).then(r => ({ code: r.code, out: r.out, err: r.err,
+    stdoutHash: hasher ? hasher.digest('hex') : null, hashedBytes: hashed }));
 }
+
+/* Resolve a renderer-supplied file path safely: absolute, realpath()
+   resolved (symlinks and '..' collapsed), never inside /proc, /sys or
+   /dev, and a regular file. Returns the resolved path. */
+async function resolveUserFile(p) {
+  if (typeof p !== 'string' || !path.isAbsolute(p)) throw new Error('Choose a file first.');
+  let real;
+  try { real = await fsp.realpath(p); }
+  catch { throw new Error('That file could not be read.'); }
+  if (core.isForbiddenSystemPath(real)) {
+    throw new Error('Files under /proc, /sys and /dev cannot be used here.');
+  }
+  const st = await fsp.stat(real).catch(() => null);
+  if (!st || !st.isFile()) throw new Error('That path is not a regular file.');
+  return { path: real, stat: st };
+}
+
+/* Claim the single job slot synchronously, before any await, so two
+   concurrent operations can never overwrite each other's job record
+   (the loser would become uncancellable). */
+function claimJob(id) {
+  if (activeJob) throw new Error('Another operation is already running.');
+  activeJob = { id, child: null, cancelled: false };
+  return activeJob;
+}
+function releaseJob(job) { if (activeJob === job) activeJob = null; }
 
 /* ---------- device listing ---------- */
 async function listDevices() {
@@ -155,14 +173,15 @@ function hashHelperPath() {
   return fs.existsSync(local) ? local : null;
 }
 async function hashFile(filePath, phase = 'checksum') {
-  const st = await fsp.stat(filePath);
-  if (!st.isFile()) throw new Error('That path is not a regular file.');
+  const resolved = await resolveUserFile(filePath);
+  filePath = resolved.path;
+  const st = resolved.stat;
   const started = Date.now();
   const bin = hashHelperPath();
   if (bin) {
     let lastSent = 0;
     const r = await run([bin, 'sha256', filePath], {
-      timeoutMs: 0,
+      timeoutMs: 0, trackJob: true,
       onStderr: text => {
         const m = text.match(/PROGRESS (\d+) (\d+)/g);
         if (!m) return;
@@ -219,7 +238,11 @@ async function createPlan(payload) {
     params = { filesystem, label: labelCheck.label };
     steps = core.buildFormatSteps(dev, filesystem, labelCheck.label);
   } else {
-    const isoPath = String(payload.isoPath || '');
+    const rawIso = String(payload.isoPath || '');
+    const isoPath = await fsp.realpath(rawIso).catch(() => rawIso);
+    if (core.isForbiddenSystemPath(isoPath)) {
+      throw new Error('Files under /proc, /sys and /dev cannot be used here.');
+    }
     const inspected = inspectedIsos.get(isoPath);
     if (!inspected) throw new Error('Inspect the ISO image first so its SHA-256 is known.');
     const st = await fsp.stat(isoPath).catch(() => null);
@@ -291,7 +314,7 @@ async function executeRealSteps(plan) {
     if (step.kind === 'verify' && plan.action === 'bootable') {
       const blocks = Math.ceil(plan.params.isoSize / (4 * 1024 * 1024));
       const argv = [...step.argv, `count=${blocks}`];
-      const r = await run(argv, { timeoutMs: 0, hashStdoutLimit: plan.params.isoSize });
+      const r = await run(argv, { timeoutMs: 0, trackJob: true, hashStdoutLimit: plan.params.isoSize });
       if (activeJob.cancelled) throw new Error('Cancelled.');
       if (r.code !== 0) throw new Error('Verification read-back failed. The drive contents are not trusted.');
       if (r.hashedBytes !== plan.params.isoSize || !core.checksumsEqual(r.stdoutHash, plan.params.isoSha256)) {
@@ -304,20 +327,15 @@ async function executeRealSteps(plan) {
       await sleep(600);
       const { devices } = await listDevices();
       const dev = devices.find(d => d.path === plan.device.path);
-      const part = dev && dev.partitions[0];
-      const expectedFs = core.expectedFstype(plan.params.filesystem);
-      if (!part || part.fstype !== expectedFs) {
-        throw new Error(`Format verification failed: expected a ${expectedFs} filesystem on the first partition.`);
-      }
-      if (part.label && part.label.toLowerCase() !== plan.params.label.toLowerCase()) {
-        throw new Error(`Format verification failed: label is "${part.label}", expected "${plan.params.label}".`);
-      }
+      const verified = core.verifyFormatResult(dev, plan.device.path,
+        plan.params.filesystem, plan.params.label);
+      if (!verified.ok) throw new Error(verified.error);
       sendProgress({ phase: 'verify', percent: 100, message: 'Verification passed: filesystem and label are correct.' });
       continue;
     }
     const isWrite = step.kind === 'write';
     const r = await run(step.argv, {
-      timeoutMs: isWrite ? 0 : 180000,
+      timeoutMs: isWrite ? 0 : 180000, trackJob: true,
       onStderr: isWrite ? text => {
         const p = core.parseDdProgress(text);
         if (p && plan.params.isoSize) {
@@ -356,56 +374,54 @@ async function executeRealSteps(plan) {
 }
 
 async function executePlan(payload) {
-  if (activeJob) throw new Error('Another operation is already running.');
   const planId = String(payload.planId || '');
-  const plan = plans.get(planId);
-  plans.delete(planId); // single-use: consumed even if validation fails below
-  if (!plan) throw new Error('This plan is no longer valid. Create a new plan.');
-  if (plan.expires < Date.now()) throw new Error('This plan expired. Review the device again and create a new plan.');
-  if (payload.acknowledged !== true) {
-    throw new Error('Confirm that you understand all data on the device will be erased.');
-  }
-  if (String(payload.typedName || '').trim() !== core.deviceName(plan.device.path)) {
-    throw new Error(`Type the device name "${core.deviceName(plan.device.path)}" exactly to confirm.`);
-  }
-  // Re-validate against a fresh device list at execution time.
-  const dev = await requireEligibleDevice(plan.device.path);
-  if (!core.sameDeviceIdentity(plan.device, dev)) {
-    throw new Error('The device identity changed since the plan was created (different serial, model, or size). Refusing to continue.');
-  }
-  if (!SIMULATE) {
-    const missing = missingTools(plan.action, plan.params.filesystem);
-    if (missing.length) throw new Error(`Required tools are missing: ${missing.join(', ')}.`);
-  }
-  activeJob = { id: planId, child: null, cancelled: false };
+  const job = claimJob(planId || 'execute'); // claimed before any await
   try {
+  const plan = plans.get(planId);
+    plans.delete(planId); // single-use: consumed even if validation fails below
+    if (!plan) throw new Error('This plan is no longer valid. Create a new plan.');
+    if (plan.expires < Date.now()) throw new Error('This plan expired. Review the device again and create a new plan.');
+    if (payload.acknowledged !== true) {
+      throw new Error('Confirm that you understand all data on the device will be erased.');
+    }
+    if (String(payload.typedName || '').trim() !== core.deviceName(plan.device.path)) {
+      throw new Error(`Type the device name "${core.deviceName(plan.device.path)}" exactly to confirm.`);
+    }
+    // Re-validate against a fresh device list at execution time.
+    const dev = await requireEligibleDevice(plan.device.path);
+    if (!core.sameDeviceIdentity(plan.device, dev)) {
+      throw new Error('The device identity changed since the plan was created (different serial, model, or size). Refusing to continue.');
+    }
+    if (!SIMULATE) {
+      const missing = missingTools(plan.action, plan.params.filesystem);
+      if (missing.length) throw new Error(`Required tools are missing: ${missing.join(', ')}.`);
+    }
     return SIMULATE ? await simulateSteps(plan) : await executeRealSteps(plan);
-  } finally {
-    activeJob = null;
-  }
+  } finally { releaseJob(job); }
 }
 
 /* ---------- eject / unmount ---------- */
 async function ejectDevice(payload, powerOff) {
-  if (activeJob) throw new Error('Another operation is already running.');
+  const job = claimJob(powerOff ? 'eject' : 'unmount'); // before any await
+  try {
   const dev = await requireEligibleDevice(String(payload.devicePath || ''));
   if (SIMULATE) {
+    releaseJob(job);
     return { ok: true, simulated: true,
       message: `[Simulation] ${dev.path} would be ${powerOff ? 'ejected' : 'unmounted'}. No device was touched.` };
   }
   if (!findTool('udisksctl')) throw new Error('udisksctl was not found. Eject is unavailable.');
-  activeJob = { id: 'eject', child: null, cancelled: false };
   try {
     for (const part of dev.partitions) {
       if ((part.mountpoints || []).length && core.isPartitionPath(part.path)) {
-        const r = await run(['udisksctl', 'unmount', '-b', part.path], { timeoutMs: 60000 });
+        const r = await run(['udisksctl', 'unmount', '-b', part.path], { timeoutMs: 60000, trackJob: true });
         if (r.code !== 0) {
           throw new Error(`Could not unmount ${part.path}. Close files using the drive and try again.`);
         }
       }
     }
     if (powerOff) {
-      const r = await run(['udisksctl', 'power-off', '-b', dev.path], { timeoutMs: 60000 });
+      const r = await run(['udisksctl', 'power-off', '-b', dev.path], { timeoutMs: 60000, trackJob: true });
       if (r.code !== 0) {
         return { ok: true, simulated: false,
           message: `${dev.path} is unmounted, but power-off is not supported for this device. It is safe to remove.` };
@@ -414,8 +430,9 @@ async function ejectDevice(payload, powerOff) {
     }
     return { ok: true, simulated: false, message: `${dev.path} unmounted.` };
   } finally {
-    activeJob = null;
+    releaseJob(job);
   }
+  } catch (e) { releaseJob(job); throw e; }
 }
 
 /* ---------- IPC ---------- */
@@ -436,9 +453,9 @@ handle('uf:cancel', () => {
   if (!activeJob) return { ok: true, message: 'Nothing is running.' };
   activeJob.cancelled = true;
   if (activeJob.child) {
-    try { activeJob.child.kill('SIGTERM'); } catch {}
     const child = activeJob.child;
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000).unref();
+    killProcessGroup(child, 'SIGTERM'); // whole group: pkexec's dd too
+    setTimeout(() => killProcessGroup(child, 'SIGKILL'), 3000);
   }
   if (activeJob.stream) { try { activeJob.stream.destroy(); } catch {} }
   return { ok: true, message: 'Cancellation requested.' };
@@ -455,39 +472,58 @@ handle('uf:pick-file', async ({ kind }) => {
   return { path: result.filePaths[0] };
 });
 handle('uf:inspect-iso', async ({ isoPath }) => {
-  if (activeJob) throw new Error('Another operation is already running.');
-  const p = String(isoPath || '');
-  if (!path.isAbsolute(p) || !/\.iso$/i.test(p)) throw new Error('Choose an .iso image file.');
-  const st = await fsp.stat(p).catch(() => null);
-  if (!st || !st.isFile() || st.size === 0) throw new Error('That ISO file is missing or empty.');
-  const fh = await fsp.open(p, 'r');
-  let headerInfo;
+  const job = claimJob('inspect'); // claimed before any await
   try {
-    const buf = Buffer.alloc(Math.min(40000, st.size));
-    await fh.read(buf, 0, buf.length, 0);
-    headerInfo = core.isoHeaderInfo(buf);
-  } finally { await fh.close(); }
-  activeJob = { id: 'inspect', child: null, cancelled: false };
-  try {
+    const raw = String(isoPath || '');
+    if (!path.isAbsolute(raw) || !/\.iso$/i.test(raw)) throw new Error('Choose an .iso image file.');
+    const { path: p, stat: st } = await resolveUserFile(raw);
+    if (st.size === 0) throw new Error('That ISO file is missing or empty.');
+    const fh = await fsp.open(p, 'r');
+    let headerInfo;
+    try {
+      const buf = Buffer.alloc(Math.min(40000, st.size));
+      await fh.read(buf, 0, buf.length, 0);
+      headerInfo = core.isoHeaderInfo(buf);
+    } finally { await fh.close(); }
     const hashed = await hashFile(p, 'iso-hash');
     const info = { path: p, size: st.size, mtimeMs: st.mtimeMs,
       sha256: hashed.sha256, engine: hashed.engine, ...headerInfo };
     inspectedIsos.set(p, info);
     return info;
-  } finally { activeJob = null; }
+  } finally { releaseJob(job); }
 });
 handle('uf:hash-file', async ({ filePath }) => {
-  if (activeJob) throw new Error('Another operation is already running.');
-  const p = String(filePath || '');
-  if (!path.isAbsolute(p)) throw new Error('Choose a file first.');
-  activeJob = { id: 'hash', child: null, cancelled: false };
+  const job = claimJob('hash'); // claimed before any await
   try {
+    const { path: p } = await resolveUserFile(String(filePath || ''));
     const hashed = await hashFile(p, 'checksum');
     return { path: p, ...hashed };
-  } finally { activeJob = null; }
+  } finally { releaseJob(job); }
 });
 
 /* ---------- window / smoke ---------- */
+/* Back law (2026-12-17): closing the window asks Stay / Exit first,
+   with stronger wording while work is running; a confirmed exit runs
+   cleanup and waits for it, leaving no zombie processes. */
+let backLawBusy = 0;
+function backLawTrack(fn) {
+  backLawBusy++;
+  return Promise.resolve().then(fn).finally(() => { backLawBusy--; });
+}
+const backLaw = installBackLaw({
+  app, dialog, ipcMain, appName: 'USBForge',
+  runningDetail: 'A USB operation is running. Exiting mid-write will cancel it and the device may be partially written and should be reformatted before use.',
+  getRunning: () => !!activeJob,
+  cleanup: async () => {
+    if (activeJob) {
+          activeJob.cancelled = true;
+          if (activeJob.stream) { try { activeJob.stream.destroy(); } catch {} }
+          if (activeJob.child) killProcessGroup(activeJob.child, 'SIGTERM');
+        }
+        await waitUntil(() => !activeJob, 10000);
+        await killChildrenAndWait(children);
+  },
+});
 function createWindow() {
   win = new BrowserWindow({
     width: 1180, height: 800, minWidth: 860, minHeight: 560,
@@ -500,6 +536,7 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', e => e.preventDefault());
+  backLaw.guard(win);
   win.loadFile(path.join(__dirname, 'index.html'));
   if (process.argv.includes('--smoke')) runSmoke();
 }
@@ -636,6 +673,6 @@ else {
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', () => {
     if (activeJob) activeJob.cancelled = true;
-    for (const c of children) { try { c.kill('SIGTERM'); } catch {} }
+    for (const c of children) killProcessGroup(c, 'SIGTERM');
   });
 }

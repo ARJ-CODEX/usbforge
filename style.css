@@ -17,7 +17,7 @@ body{background:
   transition:transform .34s cubic-bezier(.22,1,.36,1);z-index:30}
 .brand{display:flex;gap:12px;align-items:center;padding:2px 6px}
 .brand img{border-radius:12px}
-.brand strong{font-size:19px;letter-spacing:.2px}
+.brand strong{font-size:19px;letter-spacing:.2px;overflow-wrap:anywhere}
 .brand strong span{color:var(--gold)}
 .brand small{display:block;color:var(--muted);font-size:12px}
 #nav{display:flex;flex-direction:column;gap:4px}
@@ -32,8 +32,8 @@ body{background:
 .switch-row{display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer}
 main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{display:flex;align-items:center;gap:14px;padding:18px 26px 12px}
-header h1{margin:0;font-size:26px}
-header p{margin:0;color:var(--muted)}
+header h1{margin:0;font-size:26px;overflow-wrap:anywhere}
+header p{margin:0;color:var(--muted);overflow-wrap:anywhere}
 .title-wrap{flex:1;min-width:0}
 .icon-btn{display:none;background:var(--panel);border:1px solid var(--line);border-radius:12px;
   width:44px;height:44px;cursor:pointer;flex-direction:column;gap:5px;align-items:center;justify-content:center}
@@ -47,9 +47,10 @@ header p{margin:0;color:var(--muted)}
 .btn.ghost{background:var(--panel);color:var(--text);border:1px solid var(--line)}
 .btn.danger{background:linear-gradient(180deg,var(--red2),var(--red));color:#fff}
 .btn.small{padding:7px 12px;font-size:13px;border-radius:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:16px}
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
-  border-radius:var(--radius);padding:18px;box-shadow:var(--shadow);animation:rise .45s cubic-bezier(.22,1,.36,1) both}
+  border-radius:var(--radius);padding:18px;box-shadow:var(--shadow);min-width:0;
+  overflow-wrap:anywhere;animation:rise .45s cubic-bezier(.22,1,.36,1) both}
 .card h3{margin:0 0 6px;font-size:15px;color:var(--muted);font-weight:600}
 .card .big{font-size:30px;font-weight:750}
 .card .sub{color:var(--muted);font-size:13px}
@@ -63,13 +64,18 @@ header p{margin:0;color:var(--muted)}
 .meter{height:9px;background:#26262e;border-radius:99px;overflow:hidden;margin-top:10px}
 .meter>i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--gold),var(--red2));
   transition:width .7s cubic-bezier(.22,1,.36,1)}
+.toolbar-spaced{margin-top:14px}
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0 16px}
 .toolbar .spacer{flex:1}
+/* Overflow audit 2026-12-17: a select must never size to its longest
+   option (long device model/path) and widen the card or page. */
 input[type=search],select{background:var(--panel);border:1px solid var(--line);color:var(--text);
-  border-radius:12px;padding:10px 14px;font-size:14px;min-width:200px}
+  border-radius:12px;padding:10px 14px;font-size:14px;min-width:min(200px,100%);max-width:100%}
+.field select{width:100%;max-width:520px}
 input[type=search]:focus,select:focus,button:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
 table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top;
+  overflow-wrap:anywhere}
 th{color:var(--muted);font-size:13px;font-weight:600}
 tr{animation:rise .35s both}
 td .mono{font-family:ui-monospace,Consolas,monospace;font-size:13px;word-break:break-all}
@@ -111,10 +117,11 @@ pre.logs{background:#0d0d10;border:1px solid var(--line);border-radius:var(--rad
 .modal .actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
 #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:#1e1e25;color:var(--text);
   border:1px solid var(--gold);border-radius:14px;padding:12px 20px;opacity:0;pointer-events:none;z-index:60;
-  transition:opacity .3s,transform .3s;box-shadow:var(--shadow);max-width:88vw;text-align:center}
+  transition:opacity .3s,transform .3s;box-shadow:var(--shadow);max-width:88vw;text-align:center;
+  overflow-wrap:anywhere}
 #toast.show{opacity:1;transform:translate(-50%,0)}
-.guide h3{color:var(--gold2);margin:20px 0 4px}
-.guide p{color:#ddd8cc;margin:0;max-width:76ch}
+.guide h3{color:var(--gold2);margin:20px 0 4px;overflow-wrap:anywhere}
+.guide p{color:#ddd8cc;margin:0;max-width:76ch;overflow-wrap:anywhere}
 @media (max-width:900px){
   #drawer{position:fixed;top:0;bottom:0;left:0;transform:translateX(-105%)}
   #drawer.open{transform:none;box-shadow:var(--shadow)}
@@ -133,9 +140,11 @@ body.reduced-motion *,body.reduced-motion *::before,body.reduced-motion *::after
   border-radius:12px;color:var(--amber);background:rgba(240,166,60,.08);font-weight:650}
 .device-card{margin-bottom:16px}
 .device-head{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
-.device-head h3{color:var(--text);font-size:18px;margin:0}
+.device-head>div{min-width:0}
+.device-head h3{color:var(--text);font-size:18px;margin:0;overflow-wrap:anywhere}
 .device-head .meta{color:var(--muted);font-size:13px;word-break:break-word}
-.device-head .size{margin-left:auto;font-size:22px;font-weight:780;color:var(--gold2);white-space:nowrap}
+.device-head .size{margin-left:auto;font-size:22px;font-weight:780;color:var(--gold2);
+  max-width:100%;overflow-wrap:anywhere}
 .block-reasons{margin:10px 0 0;padding:10px 14px;border:1px solid rgba(224,35,46,.45);
   border-radius:12px;background:rgba(224,35,46,.07);color:#ffb3b8;font-size:13px}
 .block-reasons li{margin:2px 0}
@@ -156,13 +165,14 @@ input[type=text]:focus{outline:2px solid var(--gold);outline-offset:2px}
 pre.commands{background:#0d0d10;border:1px solid var(--line);border-radius:12px;
   padding:14px;overflow:auto;font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
 .danger-box{border:1px solid rgba(224,35,46,.55);background:rgba(224,35,46,.08);
-  border-radius:14px;padding:16px;margin:16px 0}
+  border-radius:14px;padding:16px;margin:16px 0;min-width:0;overflow-wrap:anywhere}
 .danger-box h3{color:#ff8f97;margin:0 0 6px}
 .result-box{border:1px solid rgba(67,209,124,.5);background:rgba(67,209,124,.08);
   border-radius:14px;padding:16px;margin:16px 0;word-break:break-word}
 .error-box{border:1px solid rgba(224,35,46,.55);background:rgba(224,35,46,.08);
   border-radius:14px;padding:16px;margin:16px 0;word-break:break-word}
 .ack-row{display:flex;gap:11px;align-items:flex-start;margin:14px 0;cursor:pointer}
+.ack-row span{min-width:0;overflow-wrap:anywhere}
 .ack-row input{margin-top:2px;flex:0 0 auto}
 details.health{margin-top:12px}
 details.health summary{cursor:pointer;color:var(--gold2);font-weight:650}

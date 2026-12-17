@@ -267,6 +267,38 @@ function isoHeaderInfo(header) {
   }
   return { hasBootSignature, isIso9660 };
 }
+/* Renderer-supplied file paths (ISO inspect / checksum) must never reach
+   kernel or device filesystems, even through '..' or a symlink: callers
+   realpath() first, then check the resolved path here. */
+const FORBIDDEN_FILE_ROOTS = ['/proc', '/sys', '/dev'];
+function isForbiddenSystemPath(p) {
+  if (typeof p !== 'string' || !p.startsWith('/')) return true;
+  const norm = p.replace(/\/+$/, '') || '/';
+  return FORBIDDEN_FILE_ROOTS.some(r => norm === r || norm.startsWith(r + '/'));
+}
+/* Post-format read-back: verify EVERY partition, not only the first.
+   A format creates exactly one partition with the expected filesystem and
+   label; extra partitions, a missing label, or a wrong partition node all
+   fail verification. */
+function verifyFormatResult(dev, devicePath, filesystem, label) {
+  const expectedFs = expectedFstype(filesystem);
+  const parts = (dev && dev.partitions) || [];
+  if (parts.length !== 1) {
+    return { ok: false, error: `Format verification failed: expected exactly 1 partition, found ${parts.length}.` };
+  }
+  const part = parts[0];
+  const expectedPart = partitionPath(devicePath, 1);
+  if (expectedPart && part.path !== expectedPart) {
+    return { ok: false, error: `Format verification failed: partition is ${part.path}, expected ${expectedPart}.` };
+  }
+  if (part.fstype !== expectedFs) {
+    return { ok: false, error: `Format verification failed: expected a ${expectedFs} filesystem on the first partition.` };
+  }
+  if (!part.label || part.label.toLowerCase() !== String(label).toLowerCase()) {
+    return { ok: false, error: `Format verification failed: label is "${part.label || ''}", expected "${label}".` };
+  }
+  return { ok: true };
+}
 function healthNotes(dev) {
   const notes = [];
   if (dev.readOnly) notes.push('Read-only: the device or its write-protect switch blocks writing.');
@@ -291,5 +323,5 @@ module.exports = {
   sameDeviceIdentity, validateLabel, quoteArg, previewCommand,
   unmountSteps, mkfsArgv, expectedFstype, buildFormatSteps, buildBootableSteps,
   requiredTools, isSha256Hex, checksumsEqual, parseDdProgress, isoHeaderInfo,
-  healthNotes,
+  healthNotes, isForbiddenSystemPath, FORBIDDEN_FILE_ROOTS, verifyFormatResult,
 };

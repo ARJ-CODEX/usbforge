@@ -52,7 +52,40 @@ function closeDrawer() {
   $('#drawer').classList.remove('open');
   $('#scrim').hidden = true;
 }
-function showView(view) {
+function usbFormDirty() {
+  const g = id => document.getElementById(id);
+  if (state.plan) return true;
+  const label = g('fmtLabel'), fs = g('fmtFs');
+  if (label && label.value !== 'USB') return true;
+  if (fs && fs.value !== 'fat32') return true;
+  const expected = g('expectedHash'), compare = g('compareHash');
+  if (expected && expected.value.trim() !== '') return true;
+  if (compare && compare.value.trim() !== '') return true;
+  const confirmName = g('confirmName'), ack = g('confirmAck');
+  if (confirmName && confirmName.value.trim() !== '') return true;
+  if (ack && ack.checked) return true;
+  return false;
+}
+async function showView(view) {
+  if (state.busy) {
+    const ok = await backLawConfirm({
+      title: 'Cancel the running USB operation?',
+      body: 'A USB operation is running and its progress and Cancel button are on this screen. ' +
+        'Stay to keep watching it, or cancel the operation and leave. ' +
+        'Cancelling mid-write can leave the device partially written.',
+      keepLabel: 'Stay and keep watching', discardLabel: 'Cancel operation and leave',
+    });
+    if (!ok) return false;
+    await api.cancel().catch(() => {});
+  } else if (usbFormDirty()) {
+    const ok = await backLawConfirm({
+      title: 'Discard USB form and plan?',
+      body: 'This screen has unsaved form values or a prepared plan that has not been executed. ' +
+        'Discard them and leave, or keep editing?',
+      keepLabel: 'Keep editing', discardLabel: 'Discard and leave',
+    });
+    if (!ok) return false;
+  }
   state.view = view;
   state.plan = null;
   const meta = VIEWS.find(v => v[0] === view);
@@ -60,6 +93,7 @@ function showView(view) {
   $('#viewSub').textContent = meta[2];
   buildNav();
   render();
+  return true;
 }
 async function refreshDevices() {
   const data = await api.listDevices();
@@ -162,6 +196,8 @@ function wirePlan(plan, onDone) {
       state.plan = null;
     } finally {
       state.busy = false;
+      nameInput.value = '';
+      ack.checked = false;
       update();
     }
   });
@@ -218,7 +254,7 @@ function deviceCard(dev) {
     <details class="health"><summary>Details and health</summary>
       <ul>${(dev.health || []).map(n => `<li>${esc(n)}</li>`).join('')}</ul>
     </details>
-    <div class="toolbar" style="margin-top:14px">
+    <div class="toolbar toolbar-spaced">
       <button class="btn small" data-action="format" data-device="${esc(dev.path)}"
         ${dev.eligible ? '' : 'disabled'}>Format…</button>
       <button class="btn small ghost" data-action="bootable" data-device="${esc(dev.path)}"
@@ -256,6 +292,7 @@ async function renderDevices(el) {
         return;
       }
       btn.disabled = true;
+      state.busy = true;
       try {
         const result = action === 'eject' ? await api.eject(devicePath) : await api.unmount(devicePath);
         toast(result.message);
@@ -264,7 +301,7 @@ async function renderDevices(el) {
       } catch (e) {
         toast(e.message || String(e));
         btn.disabled = false;
-      }
+      } finally { state.busy = false; }
     });
   });
 }
@@ -372,14 +409,15 @@ function renderBootable(el) {
     const picked = await api.pickFile('iso').catch(e => { toast(e.message); return { path: null }; });
     if (!picked.path) return;
     $('#hashWrap').hidden = false;
+    state.busy = true;
     try {
       state.isoInfo = await api.inspectIso(picked.path);
       state.plan = null;
       render();
     } catch (e) {
       toast(e.message || String(e));
-      $('#hashWrap').hidden = true;
-    }
+      const hw = $('#hashWrap'); if (hw) hw.hidden = true;
+    } finally { state.busy = false; }
   });
   $('#bootPlanBtn').addEventListener('click', async () => {
     try {
@@ -441,6 +479,7 @@ function renderChecksum(el) {
     const picked = await api.pickFile('file').catch(e => { toast(e.message); return { path: null }; });
     if (!picked.path) return;
     $('#checksumPath').textContent = picked.path;
+    state.busy = true;
     $('#hashWrap').hidden = false;
     $('#checksumResult').innerHTML = '';
     try {
@@ -458,7 +497,8 @@ function renderChecksum(el) {
     } catch (e) {
       $('#checksumResult').innerHTML = errorBox(e.message || String(e));
     } finally {
-      $('#hashWrap').hidden = true;
+      state.busy = false;
+      const hw = $('#hashWrap'); if (hw) hw.hidden = true;
     }
   });
 }
@@ -475,7 +515,7 @@ function renderSupport(el) {
       payment is taken in this version and no checkout is presented.</p>
       <p>Official GitHub: <span class="mono">https://github.com/ARJ-CODEX</span><br>
       Project: <span class="mono">https://github.com/ARJ-CODEX/usbforge</span></p>
-      <p>Version 1.0.0 · By A.R.J · Proprietary A.R.J license.</p>
+      <p>Version 1.0.1 · By A.R.J · Proprietary A.R.J license.</p>
     </div>`;
 }
 
@@ -495,6 +535,16 @@ $('#menuBtn').addEventListener('click', () => {
 });
 $('#scrim').addEventListener('click', closeDrawer);
 $('#refreshBtn').addEventListener('click', async () => {
+  if (state.busy) { toast('An operation is running. Use Cancel on this screen first.'); return; }
+  if (usbFormDirty()) {
+    const ok = await backLawConfirm({
+      title: 'Discard USB form and plan?',
+      body: 'Refreshing will discard the unsaved form values or prepared plan on this screen.',
+      keepLabel: 'Keep editing', discardLabel: 'Discard and refresh',
+    });
+    if (!ok) return;
+    state.plan = null;
+  }
   if (state.view === 'devices') render();
   else { await refreshDevices().catch(e => toast(e.message)); render(); }
 });
@@ -506,3 +556,87 @@ document.addEventListener('keydown', e => {
 });
 buildNav();
 render();
+
+/* ---------- Back law (2026-12-17) ----------
+   Internal Back/navigation is immediate unless unsaved changes or a running
+   operation would be lost; then a clear Keep/Discard (or Stay/Cancel)
+   choice is shown. The renderer also reports dirty/running state to the
+   main process, which asks Stay / Exit before the window closes. */
+function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel = 'Discard' }) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', title);
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;' +
+      'align-items:center;justify-content:center;padding:18px;box-sizing:border-box;' +
+      'background:rgba(0,0,0,.72)';
+    const card = document.createElement('div');
+    card.style.cssText = 'box-sizing:border-box;width:min(440px,92vw);max-height:88vh;overflow:auto;' +
+      'background:linear-gradient(160deg,#1c1a17,#0a0a0c 55%);color:#f5efe2;' +
+      'border:1px solid #e8b33c;border-radius:16px;padding:22px;' +
+      'box-shadow:0 18px 50px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.14);' +
+      'font:15px/1.5 system-ui,sans-serif';
+    const h = document.createElement('h2');
+    h.textContent = title;
+    h.style.cssText = 'margin:0 0 10px;font-size:19px;color:#ffd977;overflow-wrap:anywhere';
+    const p = document.createElement('p');
+    p.textContent = body;
+    p.style.cssText = 'margin:0 0 18px;color:#e8e0cd;overflow-wrap:anywhere';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap';
+    const keep = document.createElement('button');
+    keep.type = 'button'; keep.textContent = keepLabel;
+    keep.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:transparent;color:#ffd977;border:1px solid #e8b33c;font:inherit;font-weight:600';
+    const discard = document.createElement('button');
+    discard.type = 'button'; discard.textContent = discardLabel;
+    discard.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:linear-gradient(160deg,#ff4d55,#b3001b);color:#fff;border:1px solid #ff8a90;' +
+      'font:inherit;font-weight:700;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)';
+    const done = value => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      resolve(value);
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    keep.addEventListener('click', () => done(false));
+    discard.addEventListener('click', () => done(true));
+    overlay.addEventListener('click', e => { if (e.target === overlay) done(false); });
+    row.append(keep, discard);
+    card.append(h, p, row);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    keep.focus();
+  });
+}
+let __backLawLastState = '';
+function backLawReport(bridge, dirty, running, detail) {
+  const state = { dirty: !!dirty, running: !!running, detail: detail || '' };
+  const key = JSON.stringify(state);
+  if (key === __backLawLastState) return;
+  __backLawLastState = key;
+  try {
+    if (bridge && typeof bridge.reportExitState === 'function') bridge.reportExitState(state);
+  } catch { /* main process also tracks running work itself */ }
+}
+function backLawWatch(bridge, check) {
+  const tick = () => {
+    try {
+      const r = check() || {};
+      backLawReport(bridge, r.dirty, r.running, r.detail);
+    } catch { /* a transient DOM state must never break the app */ }
+  };
+  tick();
+  setInterval(tick, 600);
+}
+
+backLawWatch(window.usbForge, () => ({
+  dirty: usbFormDirty(),
+  running: !!state.busy,
+  detail: state.busy ? 'A USB operation is running.'
+    : usbFormDirty() ? 'The USB form or prepared plan has not been executed.' : '',
+}));

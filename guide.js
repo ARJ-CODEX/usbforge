@@ -58,5 +58,6 @@ window.UF_GUIDE = [
   ['Platform notes',
    'USBForge is a native Linux desktop application for Ubuntu and compatible distributions, delivered ' +
    'as AppImage and .deb. Builds are unsigned; verify downloads with the published SHA256SUMS file. ' +
-   'Version 1.0.0. By A.R.J. Official GitHub: https://github.com/ARJ-CODEX'],
+   'Version 1.0.1. By A.R.J. Official GitHub: https://github.com/ARJ-CODEX'],
+  ['Closing the app and unsaved changes', 'Closing the USBForge window always asks Stay or Exit first, so the app never closes by accident from its main screen. The question is stronger when there are unsaved changes or work is running, and choosing Stay leaves everything untouched. Leaving a form or prepared plan asks whether to discard it or keep editing. While a USB operation is running, navigation asks whether to stay with the progress and Cancel button or cancel the operation and leave; cancelling mid-write can leave the device partially written. After you confirm Exit, USBForge stops its own helper processes and waits for cleanup, so no zombie or orphaned processes are left behind. Your saved data and settings are preserved.'],
 ];

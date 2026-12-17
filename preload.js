@@ -1,6 +1,7 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('usbForge', {
+  reportExitState: state => { ipcRenderer.invoke('back-law:state', state).catch(() => {}); },
   meta: () => ipcRenderer.invoke('uf:meta'),
   listDevices: () => ipcRenderer.invoke('uf:list-devices'),
   createPlan: payload => ipcRenderer.invoke('uf:create-plan', payload),
