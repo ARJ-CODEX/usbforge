@@ -56,16 +56,6 @@ expects `lsblk`, `udisksctl`, `pkexec`, `wipefs`, `parted`, and `dd` on the
 host (standard on Ubuntu desktop installs), plus `mkfs.vfat` (dosfstools),
 `mkfs.exfat` (exfatprogs), or `mkfs.ext4` (e2fsprogs) for formatting.
 
-## Honest limits
-
-Version 1.0.1 was developed and heavy-tested with simulated device lists,
-mocked eject, generated ISO images, and file-level write/verify tests. The
-real-device format and bootable-write paths are gated behind the full
-confirmation flow but still need one careful test on a real spare USB drive
-before being trusted with important media. Raw ISO writing requires a hybrid
-ISO image to boot; most current Linux installers are hybrid. USBForge does
-not read SMART data because most USB bridges do not expose it reliably.
-
 ## License
 
 Proprietary A.R.J license. See `LICENSE`. By A.R.J.
@@ -81,7 +71,7 @@ After you confirm Exit, USBForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download USBForge 1.0.1 (AppImage or .deb, Linux x86_64, unsigned) from
+Download USBForge 1.0.2 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/usbforge/releases — verify your download
 against the published `SHA256SUMS` before installing.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2 — 2026-12-18
+
+- Scrollability fix (2026-12-18 audit): the fixed-height navigation
+  drawer now scrolls internally (`overflow-y:auto`), so navigation
+  items below the window height are reachable at short window heights
+  and larger font sizes instead of being clipped with no scroller.
+- Unsigned Linux x86_64 AppImage and .deb; verify the SHA-256 checksums.
+
 ## 1.0.1
 
 - Similar-bug audit hardening: process-group runner with exit-settle and group kill, job slot claimed before any await, realpath path guard refusing /proc, /sys and /dev, all-partition format verification, CSP inline style replaced with a stylesheet class, and read-only device listing can no longer overwrite the running job's child record.

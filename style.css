@@ -178,3 +178,8 @@ details.health{margin-top:12px}
 details.health summary{cursor:pointer;color:var(--gold2);font-weight:650}
 details.health li{color:var(--muted);margin:4px 0}
 @media (max-width:900px){.simulate-banner{margin:0 16px 10px}}
+
+/* Scrollability audit 2026-12-18: the fixed-height drawer had no
+   overflow-y, so nav items below the window height were unreachable
+   (no scroller). Let the drawer scroll internally. */
+#drawer{overflow-y:auto}

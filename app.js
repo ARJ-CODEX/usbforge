@@ -515,7 +515,7 @@ function renderSupport(el) {
       payment is taken in this version and no checkout is presented.</p>
       <p>Official GitHub: <span class="mono">https://github.com/ARJ-CODEX</span><br>
       Project: <span class="mono">https://github.com/ARJ-CODEX/usbforge</span></p>
-      <p>Version 1.0.1 · By A.R.J · Proprietary A.R.J license.</p>
+      <p>Version 1.0.2 · By A.R.J · Proprietary A.R.J license.</p>
     </div>`;
 }
 

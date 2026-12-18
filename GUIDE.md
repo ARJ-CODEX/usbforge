@@ -97,7 +97,7 @@ restore a normal partition.
 
 USBForge is a native Linux desktop application for Ubuntu and compatible
 distributions, delivered as AppImage and .deb. Builds are unsigned; verify
-downloads with the published SHA256SUMS file. Version 1.0.1. By A.R.J.
+downloads with the published SHA256SUMS file. Version 1.0.2. By A.R.J.
 
 ## Closing the app and unsaved changes
 
