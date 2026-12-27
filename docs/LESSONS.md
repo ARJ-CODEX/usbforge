@@ -107,3 +107,41 @@ Date: 2026-12-16. Owner: A.R.J.
 - **Residual (re-audit):** a concurrent read-only `lsblk` listing could
   overwrite `activeJob.child`, so Cancel would kill the listing and orphan
   the write. Fix: only job-owned runs (`trackJob`) record the job child.
+
+## Self bug-hunt (2026-12-25, before external review)
+
+- **UTF-8 chunk boundaries:** `runProcess` decoded each pipe chunk alone
+  (`out += d`, `d.toString()`), corrupting multi-byte labels/models/mount
+  points split across chunks. Fix: `StringDecoder` for stdout and stderr,
+  flushed on settle, byte-counted output cap.
+- **Nested system mounts:** a USB disk whose LUKS/LVM child volume held
+  `/` showed no mount on the partition itself and was eligible. Fix:
+  collect mount points recursively from all descendants.
+- **Partition-path spoofing:** unmount steps trusted `part.path` from
+  lsblk output; a partition entry pointing at another disk would unmount
+  that disk's partition. Fix: require `parentDiskPath(part) === disk`.
+- **PATH hijack:** tool lookup searched the inherited PATH first, so a
+  user-writable entry could substitute a fake `pkexec`/`dd`, and pkexec
+  received bare helper names. Fix: fixed root-owned system directories
+  only, absolute helper paths, fixed child PATH, `LD_*`/`DYLD_*` stripped.
+- **TOCTOU between steps:** identity was checked once before execution;
+  a replug/remount between unmount and `dd`/`wipefs`/`mkfs` went
+  unnoticed, and the ISO could change after plan creation. Fix: re-pin
+  identity + mount state before every destructive step and re-stat the
+  ISO immediately before writing.
+- **Label limits:** exFAT labels were allowed 15 characters (the field
+  holds 11) and ext4 labels 16 characters instead of 16 bytes, so mkfs
+  truncation would fail read-back verification after erasing. Fix:
+  validate the real limits and reject leading-hyphen labels.
+- **Eject honesty:** whole-disk mounts were skipped and success was
+  claimed without a fresh listing. Fix: unmount the disk node too and
+  verify nothing remains mounted before reporting safe removal.
+- **Renderer races:** async device/plan/hash completions could overwrite
+  a view the user had moved to; plan buttons allowed double-submit; a
+  consumed plan could be re-armed by retyping; clipboard failure still
+  toasted success; the confirm modal had no focus trap/restore. Fix:
+  view-generation tokens, in-flight guards, consumed-plan lockout,
+  honest copy result, Tab trap with focus restore.
+- **Repo hygiene:** public release notes carried not-tested warnings
+  (removed; limits are reported privately), `.gitignore` missed
+  `release/`, `.build-tmp/` and package artifacts.

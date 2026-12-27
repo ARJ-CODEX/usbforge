@@ -38,6 +38,8 @@
       "style.css",
       "app.js",
       "guide.js",
+      "arj-home.webp",
+      "arj-donate.webp",
       "icon-192.png",
       "icon-512.png",
       "LICENSE",
@@ -90,7 +92,10 @@
         "util-linux",
         "udisks2",
         "policykit-1",
-        "parted"
+        "parted",
+        "dosfstools",
+        "exfatprogs",
+        "e2fsprogs"
       ],
       "compression": "gz"
     }

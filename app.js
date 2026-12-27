@@ -26,6 +26,10 @@ const state = {
 };
 
 let toastTimer = null;
+/* Async completions must land on the view that started them: every view
+   change bumps the generation, and stale completions are dropped instead
+   of overwriting the screen the user has moved to. */
+let viewGen = 0;
 function toast(message) {
   const el = $('#toast');
   el.textContent = message;
@@ -35,6 +39,11 @@ function toast(message) {
 }
 function loading(label) {
   return `<div class="loading"><div class="spinner"></div><span>${esc(label)}</span></div>`;
+}
+/* Strip Electron IPC wrapper noise from user-facing errors. */
+function cleanError(e) {
+  return String((e && e.message) || e || 'Unknown error')
+    .replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
 }
 function errorBox(message) {
   return `<div class="error-box" role="alert"><strong>Stopped.</strong> ${esc(message)}</div>`;
@@ -67,6 +76,7 @@ function usbFormDirty() {
   return false;
 }
 async function showView(view) {
+  if (view === state.view) return true;
   if (state.busy) {
     const ok = await backLawConfirm({
       title: 'Cancel the running USB operation?',
@@ -87,6 +97,7 @@ async function showView(view) {
     if (!ok) return false;
   }
   state.view = view;
+  viewGen++;
   state.plan = null;
   const meta = VIEWS.find(v => v[0] === view);
   $('#viewTitle').textContent = meta[1];
@@ -136,7 +147,7 @@ function planHtml(plan) {
     Serial: <span class="mono">${esc(d.serial || 'not reported')}</span> ·
     Size: ${formatBytes(d.sizeBytes)} · Transport: ${esc(d.transport || 'unknown')}</p>
     ${plan.warnings.map(w => `<p>${esc(w)}</p>`).join('')}
-    <p>Exact commands, in order. Privileged steps ask for administrator approval:</p>
+    <p>Planned commands, in order. Privileged steps ask for administrator approval. Verification re-reads the device list:</p>
     <pre class="commands">${plan.steps.map(s => esc(s.preview)).join('\n')}</pre>
     <p>This plan expires at ${esc(expiry)} and can be used only once. The device identity is
     re-checked immediately before writing.</p>
@@ -174,10 +185,16 @@ function wirePlan(plan, onDone) {
   ack.addEventListener('change', update);
   $('#planCancelBtn').addEventListener('click', () => { state.plan = null; render(); });
   $('#jobCancelBtn').addEventListener('click', async () => {
-    await api.cancel().catch(() => {});
-    toast('Cancellation requested.');
+    try {
+      const r = await api.cancel();
+      toast(r && r.message ? r.message : 'Cancellation requested.');
+    } catch (e) { toast(`Cancel failed: ${cleanError(e)}`); }
   });
+  let consumed = false;
   executeBtn.addEventListener('click', async () => {
+    if (consumed || state.busy) return;
+    consumed = true; // a plan is single-use in the main process too
+    const gen = viewGen;
     state.busy = true;
     update();
     $('#progressWrap').hidden = false;
@@ -186,26 +203,30 @@ function wirePlan(plan, onDone) {
       const result = await api.executePlan({
         planId: plan.planId, typedName: nameInput.value.trim(), acknowledged: ack.checked,
       });
-      $('#resultSlot').innerHTML =
+      const slot = gen === viewGen ? $('#resultSlot') : null;
+      if (slot) slot.innerHTML =
         `<div class="result-box" id="resultBox">${esc(result.message)}</div>`;
-      state.plan = null;
+      if (state.plan === plan) state.plan = null;
       await refreshDevices().catch(() => {});
       if (onDone) onDone(result);
     } catch (e) {
-      $('#resultSlot').innerHTML = errorBox(e.message || String(e));
-      state.plan = null;
+      const slot = gen === viewGen ? $('#resultSlot') : null;
+      if (slot) slot.innerHTML = errorBox(cleanError(e));
+      if (state.plan === plan) state.plan = null;
     } finally {
       state.busy = false;
       nameInput.value = '';
       ack.checked = false;
-      update();
+      nameInput.disabled = true;
+      ack.disabled = true;
+      executeBtn.disabled = true;
     }
   });
 }
 api.onProgress(data => {
   const fill = $('#progressFill');
   const label = $('#progressLabel');
-  if (fill && typeof data.percent === 'number') fill.style.width = `${data.percent}%`;
+  if (fill && typeof data.percent === 'number') fill.style.width = `${Math.max(0, Math.min(100, data.percent))}%`;
   if (label) {
     const bytes = data.bytesTotal
       ? ` (${formatBytes(data.bytesDone || 0)} of ${formatBytes(data.bytesTotal)})` : '';
@@ -214,7 +235,7 @@ api.onProgress(data => {
   }
   const hashFill = $('#hashFill');
   const hashLabel = $('#hashLabel');
-  if (hashFill && typeof data.percent === 'number') hashFill.style.width = `${data.percent}%`;
+  if (hashFill && typeof data.percent === 'number') hashFill.style.width = `${Math.max(0, Math.min(100, data.percent))}%`;
   if (hashLabel) hashLabel.textContent = `${data.message || ''} ${data.percent ?? ''}%`;
 });
 
@@ -260,22 +281,26 @@ function deviceCard(dev) {
       <button class="btn small ghost" data-action="bootable" data-device="${esc(dev.path)}"
         ${dev.eligible ? '' : 'disabled'}>Bootable USB…</button>
       <button class="btn small ghost" data-action="unmount" data-device="${esc(dev.path)}"
-        ${dev.eligible ? '' : 'disabled'}>Unmount</button>
+        ${dev.ejectable ? '' : 'disabled'}>Unmount</button>
       <button class="btn small ghost" data-action="eject" data-device="${esc(dev.path)}"
-        ${dev.eligible ? '' : 'disabled'}>Eject</button>
+        ${dev.ejectable ? '' : 'disabled'}>Eject</button>
     </div>
   </article>`;
 }
 async function renderDevices(el) {
+  const gen = viewGen;
   el.innerHTML = loading('Reading devices…');
+  let data;
   try {
-    await refreshDevices();
+    data = await refreshDevices();
   } catch (e) {
-    el.innerHTML = errorBox(e.message || String(e));
+    if (gen === viewGen) el.innerHTML = errorBox(cleanError(e));
     return;
   }
+  if (gen !== viewGen) return;
   const missing = Object.entries(state.tools).filter(([, ok]) => !ok).map(([n]) => n);
   el.innerHTML = `
+    ${data.devicesTruncated ? '<div class="error-box">Only the first 128 disks are shown.</div>' : ''}
     ${missing.length ? `<div class="error-box">Missing system tools: ${esc(missing.join(', '))}.
       Actions that need them are refused. See the Guide for package names.</div>` : ''}
     <div id="deviceList">
@@ -294,12 +319,13 @@ async function renderDevices(el) {
       btn.disabled = true;
       state.busy = true;
       try {
+        const gen = viewGen;
         const result = action === 'eject' ? await api.eject(devicePath) : await api.unmount(devicePath);
         toast(result.message);
         await refreshDevices();
-        render();
+        if (gen === viewGen && state.view === 'devices') render();
       } catch (e) {
-        toast(e.message || String(e));
+        toast(cleanError(e));
         btn.disabled = false;
       } finally { state.busy = false; }
     });
@@ -327,7 +353,7 @@ function renderFormat(el) {
       </div>
       <div class="field">
         <label for="fmtLabel">Volume label</label>
-        <input type="text" id="fmtLabel" maxlength="16" value="USB" autocomplete="off">
+        <input type="text" id="fmtLabel" maxlength="11" value="USB" autocomplete="off">
         <div class="hint" id="fmtLabelHint">FAT32: up to 11 characters, stored in uppercase.</div>
       </div>
       <div class="toolbar">
@@ -339,26 +365,35 @@ function renderFormat(el) {
   wireBack();
   const hints = {
     fat32: 'FAT32: up to 11 characters, stored in uppercase.',
-    exfat: 'exFAT: up to 15 characters.',
-    ext4: 'ext4: up to 16 characters.',
+    exfat: 'exFAT: up to 11 characters.',
+    ext4: 'ext4: up to 16 bytes.',
   };
-  $('#fmtFs').addEventListener('change', e => { $('#fmtLabelHint').textContent = hints[e.target.value]; });
+  $('#fmtFs').addEventListener('change', e => {
+    $('#fmtLabelHint').textContent = hints[e.target.value];
+    $('#fmtLabel').maxLength = e.target.value === 'ext4' ? 16 : 11;
+  });
   $('#fmtDevice').addEventListener('change', e => { state.selectedDevice = e.target.value; });
   if (state.plan && state.plan.action === 'format') wirePlan(state.plan);
   $('#fmtPlanBtn').addEventListener('click', async () => {
+    const btn = $('#fmtPlanBtn');
+    if (btn.disabled || state.busy) return;
+    btn.disabled = true;
+    const gen = viewGen;
     try {
-      state.plan = await api.createPlan({
+      const plan = await api.createPlan({
         action: 'format',
         devicePath: $('#fmtDevice').value,
         filesystem: $('#fmtFs').value,
         label: $('#fmtLabel').value,
       });
+      if (gen !== viewGen) return; // stale completion: plan must not leak into another view
+      state.plan = plan;
       $('#planSlot').innerHTML = planHtml(state.plan);
       wirePlan(state.plan);
       $('#confirmName').focus();
     } catch (e) {
-      $('#planSlot').innerHTML = errorBox(e.message || String(e));
-    }
+      if (gen === viewGen) $('#planSlot').innerHTML = errorBox(cleanError(e));
+    } finally { btn.disabled = false; }
   });
 }
 
@@ -379,6 +414,7 @@ function renderBootable(el) {
         <div class="progress-wrap" id="hashWrap" hidden>
           <div class="progress-track"><div class="progress-fill" id="hashFill"></div></div>
           <div class="progress-label" id="hashLabel"></div>
+          <div class="toolbar"><button class="btn ghost small" id="isoHashCancelBtn">Cancel hashing</button></div>
         </div>
         ${iso ? `<div class="hint">Size ${formatBytes(iso.size)} ·
           SHA-256 <span class="mono">${esc(iso.sha256)}</span><br>
@@ -404,35 +440,48 @@ function renderBootable(el) {
     </div>`;
   wireBack();
   $('#bootDevice').addEventListener('change', e => { state.selectedDevice = e.target.value; });
+  const isoCancel = $('#isoHashCancelBtn');
+  if (isoCancel) isoCancel.addEventListener('click', async () => {
+    try { const r = await api.cancel(); toast(r && r.message ? r.message : 'Cancellation requested.'); }
+    catch (e) { toast(`Cancel failed: ${cleanError(e)}`); }
+  });
   if (state.plan && state.plan.action === 'bootable') wirePlan(state.plan);
   $('#pickIsoBtn').addEventListener('click', async () => {
-    const picked = await api.pickFile('iso').catch(e => { toast(e.message); return { path: null }; });
-    if (!picked.path) return;
-    $('#hashWrap').hidden = false;
+    if (state.busy) return;
     state.busy = true;
+    const gen = viewGen;
     try {
+      const picked = await api.pickFile('iso');
+      if (!picked.path) return;
+      const hw = $('#hashWrap'); if (hw) hw.hidden = false;
       state.isoInfo = await api.inspectIso(picked.path);
-      state.plan = null;
-      render();
+      if (gen === viewGen) state.plan = null;
+      if (gen === viewGen && state.view === 'bootable') render();
     } catch (e) {
-      toast(e.message || String(e));
+      toast(cleanError(e));
       const hw = $('#hashWrap'); if (hw) hw.hidden = true;
     } finally { state.busy = false; }
   });
   $('#bootPlanBtn').addEventListener('click', async () => {
+    const btn = $('#bootPlanBtn');
+    if (btn.disabled || state.busy) return;
+    btn.disabled = true;
+    const gen = viewGen;
     try {
-      state.plan = await api.createPlan({
+      const plan = await api.createPlan({
         action: 'bootable',
         devicePath: $('#bootDevice').value,
         isoPath: state.isoInfo.path,
         expectedSha256: $('#expectedHash').value.trim(),
       });
+      if (gen !== viewGen) return; // stale completion: plan must not leak into another view
+      state.plan = plan;
       $('#planSlot').innerHTML = planHtml(state.plan);
       wirePlan(state.plan);
       $('#confirmName').focus();
     } catch (e) {
-      $('#planSlot').innerHTML = errorBox(e.message || String(e));
-    }
+      if (gen === viewGen) $('#planSlot').innerHTML = errorBox(cleanError(e));
+    } finally { btn.disabled = false; }
   });
 }
 
@@ -476,26 +525,33 @@ function renderChecksum(el) {
   $('#compareHash').addEventListener('input', compare);
   $('#hashCancelBtn').addEventListener('click', () => api.cancel().catch(() => {}));
   $('#pickFileBtn').addEventListener('click', async () => {
-    const picked = await api.pickFile('file').catch(e => { toast(e.message); return { path: null }; });
-    if (!picked.path) return;
-    $('#checksumPath').textContent = picked.path;
+    if (state.busy) return;
     state.busy = true;
+    const gen = viewGen;
+    const picked = await api.pickFile('file').catch(e => { toast(cleanError(e)); return { path: null }; });
+    if (!picked.path) { state.busy = false; return; }
+    if (gen !== viewGen) { state.busy = false; return; }
+    $('#checksumPath').textContent = picked.path;
     $('#hashWrap').hidden = false;
     $('#checksumResult').innerHTML = '';
     try {
       const result = await api.hashFile(picked.path);
+      if (gen !== viewGen) return;
       currentHash = result.sha256;
       $('#checksumResult').innerHTML = `
         <p>Size ${formatBytes(result.size)} · ${esc(result.engine)} · ${result.ms} ms</p>
         <p class="mono" id="checksumValue">${esc(result.sha256)}</p>
         <div class="toolbar"><button class="btn ghost small" id="copyHashBtn">Copy SHA-256</button></div>`;
       $('#copyHashBtn').addEventListener('click', async () => {
-        await navigator.clipboard.writeText(currentHash).catch(() => {});
-        toast('SHA-256 copied.');
+        try {
+          await navigator.clipboard.writeText(currentHash);
+          toast('SHA-256 copied.');
+        } catch { toast('Copy failed. Select the hash and copy it manually.'); }
       });
       compare();
     } catch (e) {
-      $('#checksumResult').innerHTML = errorBox(e.message || String(e));
+      const slot = $('#checksumResult');
+      if (slot && gen === viewGen) slot.innerHTML = errorBox(cleanError(e));
     } finally {
       state.busy = false;
       const hw = $('#hashWrap'); if (hw) hw.hidden = true;
@@ -513,9 +569,8 @@ function renderSupport(el) {
       <h3>Support and Pro</h3>
       <p>USBForge is free to use. A Pro tier and sponsor options are planned; no
       payment is taken in this version and no checkout is presented.</p>
-      <p>Official GitHub: <span class="mono">https://github.com/ARJ-CODEX</span><br>
-      Project: <span class="mono">https://github.com/ARJ-CODEX/usbforge</span></p>
-      <p>Version 1.0.2 · By A.R.J · Proprietary A.R.J license.</p>
+      <p>You can support A.R.J voluntarily through the coffee icon in this app, which opens the official donate page. No feature is locked behind a donation.</p>
+      <p>Version 1.0.2 · Proprietary A.R.J license.</p>
     </div>`;
 }
 
@@ -546,7 +601,7 @@ $('#refreshBtn').addEventListener('click', async () => {
     state.plan = null;
   }
   if (state.view === 'devices') render();
-  else { await refreshDevices().catch(e => toast(e.message)); render(); }
+  else { await refreshDevices().catch(e => toast(cleanError(e))); render(); }
 });
 $('#reduceMotion').addEventListener('change', e => {
   document.body.classList.toggle('reduced-motion', e.target.checked);
@@ -594,13 +649,19 @@ function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel 
     discard.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
       'background:linear-gradient(160deg,#ff4d55,#b3001b);color:#fff;border:1px solid #ff8a90;' +
       'font:inherit;font-weight:700;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)';
+    const previouslyFocused = document.activeElement;
     const done = value => {
       document.removeEventListener('keydown', onKey, true);
       overlay.remove();
+      if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
       resolve(value);
     };
     const onKey = e => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        (document.activeElement === keep ? discard : keep).focus();
+      }
     };
     document.addEventListener('keydown', onKey, true);
     keep.addEventListener('click', () => done(false));

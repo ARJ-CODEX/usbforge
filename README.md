@@ -32,7 +32,11 @@ Project: https://github.com/ARJ-CODEX/usbforge
 Formatting and bootable writing erase the whole target device. USBForge
 re-validates the device against a fresh listing immediately before writing,
 checks the device identity (path, size, serial/model) against the reviewed
-plan, and consumes each plan after one use or two minutes. Privileged steps
+plan, re-checks identity and mount state immediately before every
+destructive step, and consumes each plan after one use or two minutes.
+System tools are resolved only in fixed root-owned system directories
+(never through the inherited PATH), and privileged helpers are passed to
+`pkexec` by absolute path. Privileged steps
 run only through the system administrator prompt (`pkexec`); there is no
 silent sudo and no shell. The renderer is sandboxed with context isolation
 and no Node integration, IPC payloads are validated in the main process, and
@@ -58,9 +62,9 @@ host (standard on Ubuntu desktop installs), plus `mkfs.vfat` (dosfstools),
 
 ## License
 
-Proprietary A.R.J license. See `LICENSE`. By A.R.J.
+Proprietary A.R.J license. See `LICENSE`.
 
-## Version 1.0.1 — closing and unsaved changes
+## Closing and unsaved changes
 
 Closing the USBForge window always asks **Stay** or **Exit** first, so the
 app never closes by accident from its main screen. The question is

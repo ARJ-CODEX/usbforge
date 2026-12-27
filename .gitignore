@@ -1,4 +1,10 @@
 node_modules/
 dist/
+release/
+.build-tmp/
 rust/target/
 fixtures/test.iso
+*.AppImage
+*.deb
+SHA256SUMS
+SHA256SUMS.txt

@@ -8,6 +8,8 @@ const PARTITION_RE = /^\/dev\/(sd[a-z]+\d+|nvme\d+n\d+p\d+|mmcblk\d+p\d+)$/;
 const SYSTEM_MOUNTS = ['/', '/home', '/boot', '/boot/efi', '/usr', '/var', '/etc', '/opt', '/root'];
 const FILESYSTEMS = ['fat32', 'exfat', 'ext4'];
 const MIN_DEVICE_BYTES = 64 * 1024 * 1024;
+const MAX_DEVICES = 128;
+const MAX_PARTITIONS = 128;
 
 function formatBytes(n) {
   if (!Number.isFinite(n) || n < 0) return '0 B';
@@ -26,7 +28,7 @@ function sanitizeText(value, maxLen = 120) {
   if (value == null) return '';
   // Strip control characters (including escape sequences) from device-supplied
   // strings such as model, serial, and label before they reach the UI or logs.
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, maxLen);
+  return [...String(value).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '').trim()].slice(0, maxLen).join('');
 }
 function escHtml(value) {
   return String(value == null ? '' : value)
@@ -52,9 +54,12 @@ function normalizePartition(raw) {
   const mountpoints = Array.isArray(raw.mountpoints)
     ? raw.mountpoints.filter(m => typeof m === 'string' && m.length).map(m => sanitizeText(m, 300))
     : (typeof raw.mountpoint === 'string' && raw.mountpoint ? [sanitizeText(raw.mountpoint, 300)] : []);
+  const partPath = typeof raw.path === 'string' ? raw.path : `/dev/${sanitizeText(raw.name, 64)}`;
   return {
-    name: sanitizeText(raw.name, 64),
-    path: typeof raw.path === 'string' ? raw.path : `/dev/${sanitizeText(raw.name, 64)}`,
+    // Name is derived from the validated path, never trusted from lsblk:
+    // a spoofed name would make the typed confirmation name unmatchable.
+    name: isPartitionPath(partPath) ? partPath.slice(5) : sanitizeText(raw.name, 64),
+    path: partPath,
     sizeBytes: Number(raw.size) || 0,
     type: sanitizeText(raw.type, 32),
     fstype: sanitizeText(raw.fstype, 32),
@@ -63,11 +68,47 @@ function normalizePartition(raw) {
     readOnly: raw.ro === true,
   };
 }
+function collectMountpoints(raw, out, depth = 0, budget = { nodes: 512 }) {
+  // Hostile/deep lsblk trees must not overflow the stack or hang listing.
+  if (!raw || typeof raw !== 'object' || depth > 16 || budget.nodes-- <= 0) return out;
+  const mps = Array.isArray(raw.mountpoints) ? raw.mountpoints
+    : (typeof raw.mountpoint === 'string' && raw.mountpoint ? [raw.mountpoint] : []);
+  for (const m of mps) if (typeof m === 'string' && m.length) out.push(sanitizeText(m, 300));
+  for (const c of (Array.isArray(raw.children) ? raw.children : [])) {
+    if (c && typeof c === 'object') collectMountpoints(c, out, depth + 1, budget);
+  }
+  return out;
+}
+const MAPPER_RE = /^\/dev\/mapper\/[A-Za-z0-9_.\-]+$/;
+function isMapperPath(p) { return typeof p === 'string' && MAPPER_RE.test(p); }
+/* Nested holder volumes (LUKS crypt, LVM, RAID) under a partition: their
+   mounts block formatting, so retain enough to unmount/lock them first. */
+function collectHolders(raw, parentPath, out = [], depth = 0, budget = { nodes: 512 }) {
+  if (!raw || typeof raw !== 'object' || depth > 16 || budget.nodes-- <= 0) return out;
+  for (const c of (Array.isArray(raw.children) ? raw.children : [])) {
+    if (!c || typeof c !== 'object') continue;
+    const cPath = typeof c.path === 'string' ? c.path : '';
+    const type = sanitizeText(c.type, 32);
+    if (depth >= 1 && (isMapperPath(cPath) || ['crypt', 'lvm', 'raid0', 'raid1', 'raid5', 'raid6', 'raid10'].includes(type))) {
+      out.push({ path: cPath, type, parentPath,
+        mountpoints: Array.isArray(c.mountpoints)
+          ? c.mountpoints.filter(m => typeof m === 'string' && m.length).map(m => sanitizeText(m, 300)) : [] });
+    }
+    collectHolders(c, isPartitionPath(cPath) ? cPath : parentPath, out, depth + 1, budget);
+  }
+  return out;
+}
 function normalizeDevice(raw) {
   const children = Array.isArray(raw.children) ? raw.children : [];
+  const partChildren = children.filter(c => c && (c.type === 'part' || isPartitionPath(c.path || '')));
+  /* Mount points of nested children (LUKS/LVM volumes under a partition)
+     belong to this disk: a USB stick whose encrypted volume holds '/'
+     must be blocked even though the partition itself shows no mount. */
+  const descendantMounts = [...new Set(collectMountpoints(raw, []))];
+  const devPath = typeof raw.path === 'string' ? raw.path : `/dev/${sanitizeText(raw.name, 64)}`;
   return {
-    name: sanitizeText(raw.name, 64),
-    path: typeof raw.path === 'string' ? raw.path : `/dev/${sanitizeText(raw.name, 64)}`,
+    name: isDevicePath(devPath) ? devPath.slice(5) : sanitizeText(raw.name, 64),
+    path: devPath,
     sizeBytes: Number(raw.size) || 0,
     type: sanitizeText(raw.type, 32),
     removable: raw.rm === true,
@@ -81,16 +122,21 @@ function normalizeDevice(raw) {
     label: sanitizeText(raw.label, 64),
     mountpoints: Array.isArray(raw.mountpoints)
       ? raw.mountpoints.filter(m => typeof m === 'string' && m.length).map(m => sanitizeText(m, 300)) : [],
-    partitions: children.filter(c => c && (c.type === 'part' || isPartitionPath(c.path || '')))
-      .map(normalizePartition),
+    descendantMountpoints: descendantMounts,
+    partitions: partChildren.slice(0, MAX_PARTITIONS).map(normalizePartition),
+    partitionsTruncated: partChildren.length > MAX_PARTITIONS,
+    holders: collectHolders(raw, devPath),
   };
 }
-function parseLsblk(text) {
+function parseLsblkResult(text) {
   let data;
-  try { data = JSON.parse(String(text)); } catch { return []; }
-  const rows = Array.isArray(data && data.blockdevices) ? data.blockdevices : [];
-  return rows.filter(r => r && typeof r === 'object').map(normalizeDevice);
+  try { data = JSON.parse(String(text)); } catch { return { ok: false, devices: [], truncated: false }; }
+  if (!data || !Array.isArray(data.blockdevices)) return { ok: false, devices: [], truncated: false };
+  const rows = data.blockdevices.filter(r => r && typeof r === 'object');
+  return { ok: true, truncated: rows.length > MAX_DEVICES,
+    devices: rows.slice(0, MAX_DEVICES).map(normalizeDevice) };
 }
+function parseLsblk(text) { return parseLsblkResult(text).devices; }
 function parseProcMounts(text) {
   const rows = [];
   for (const line of String(text).split('\n')) {
@@ -101,12 +147,30 @@ function parseProcMounts(text) {
   }
   return rows;
 }
+/* Swap devices are NOT in /proc/mounts; they live in /proc/swaps. */
+function parseProcSwaps(text) {
+  const rows = [];
+  for (const line of String(text).split('\n').slice(1)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 2 && parts[1] === 'partition') {
+      rows.push({ source: parts[0], mount: '[SWAP]', fstype: 'swap' });
+    }
+  }
+  return rows;
+}
 /* Disks that hold the running system: root, home, boot, other system mounts,
    and swap. These are hard-blocked even if some layer reports them removable. */
+/* A mount below a system directory (e.g. /var/lib/docker, /home/user)
+   is still part of the running system, not only the exact directory. */
+function isSystemMount(mount) {
+  if (typeof mount !== 'string' || !mount) return false;
+  if (mount === '[SWAP]') return true;
+  return SYSTEM_MOUNTS.some(s => mount === s || (s !== '/' && mount.startsWith(s + '/')));
+}
 function systemDiskPaths(mounts) {
   const disks = new Set();
   for (const m of mounts || []) {
-    const isSystem = SYSTEM_MOUNTS.includes(m.mount) || m.fstype === 'swap';
+    const isSystem = isSystemMount(m.mount) || m.fstype === 'swap';
     if (!isSystem) continue;
     const parent = parentDiskPath(m.source);
     if (parent) disks.add(parent);
@@ -114,7 +178,7 @@ function systemDiskPaths(mounts) {
   return disks;
 }
 function deviceMountpoints(dev) {
-  const mounts = [...(dev.mountpoints || [])];
+  const mounts = [...(dev.mountpoints || []), ...(dev.descendantMountpoints || [])];
   for (const p of dev.partitions || []) mounts.push(...(p.mountpoints || []));
   return mounts;
 }
@@ -128,8 +192,10 @@ function classifyDevice(dev, systemDisks) {
     reasons.push('Not removable. Internal disks are never write targets in USBForge.');
   }
   const tran = (dev && dev.transport) || '';
-  if (tran && tran !== 'usb' && tran !== 'mmc') {
-    reasons.push(`Transport "${tran}" is not USB or SD/MMC. Blocked for safety.`);
+  if (tran !== 'usb' && tran !== 'mmc') {
+    reasons.push(tran
+      ? `Transport "${tran}" is not USB or SD/MMC. Blocked for safety.`
+      : 'Transport is not reported as USB or SD/MMC. Blocked for safety.');
   }
   if (dev && dev.readOnly) reasons.push('Device is read-only.');
   if (!dev || !(dev.sizeBytes >= MIN_DEVICE_BYTES)) {
@@ -139,10 +205,16 @@ function classifyDevice(dev, systemDisks) {
     reasons.push('Contains the running system (root, home, boot, or swap). Permanently blocked.');
   }
   const mounts = dev ? deviceMountpoints(dev) : [];
-  if (mounts.some(m => SYSTEM_MOUNTS.includes(m) || m === '[SWAP]')) {
+  if (mounts.some(m => isSystemMount(m))) {
     reasons.push('A partition is mounted as part of the running system. Permanently blocked.');
   }
-  return { ...dev, eligible: reasons.length === 0, blockReasons: reasons };
+  const systemBlocked = mounts.some(m => isSystemMount(m)) ||
+    !!(dev && systemDisks && systemDisks.has(dev.path));
+  // Unmount/eject is safe for any whole disk that holds no part of the
+  // running system, even when it is not an eligible write target
+  // (e.g. a SATA dock): udisks still refuses busy mounts.
+  const ejectable = !!dev && dev.type === 'disk' && isDevicePath(dev.path) && !systemBlocked;
+  return { ...dev, eligible: reasons.length === 0, blockReasons: reasons, ejectable };
 }
 function classifyDevices(devices, mounts) {
   const sys = systemDiskPaths(mounts || []);
@@ -164,7 +236,10 @@ function validateLabel(filesystem, label) {
   if (!FILESYSTEMS.includes(filesystem)) return { ok: false, error: 'Choose FAT32, exFAT, or ext4.' };
   const value = typeof label === 'string' ? label.trim() : '';
   if (!value) return { ok: false, error: 'Enter a volume label.' };
-  if (/[\u0000-\u001f\u007f/\\:*?"<>|]/.test(value)) {
+  if (value.startsWith('-')) {
+    return { ok: false, error: 'Label must not start with a hyphen.' };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069/\\:*?"<>|]/.test(value)) {
     return { ok: false, error: 'Label contains characters that filesystems do not allow.' };
   }
   if (filesystem === 'fat32') {
@@ -173,10 +248,16 @@ function validateLabel(filesystem, label) {
     return { ok: true, label: value.toUpperCase() };
   }
   if (filesystem === 'exfat') {
-    if (value.length > 15) return { ok: false, error: 'exFAT labels are at most 15 characters.' };
+    // The exFAT volume label field holds at most 11 UTF-16 code units;
+    // counting code points would let astral characters overflow it and
+    // mkfs truncation would fail verification after the disk is erased.
+    if (value.length > 11) return { ok: false, error: 'exFAT labels are at most 11 characters.' };
     return { ok: true, label: value };
   }
-  if (value.length > 16) return { ok: false, error: 'ext4 labels are at most 16 characters.' };
+  // ext4 labels are at most 16 bytes, not 16 characters.
+  if (new TextEncoder().encode(value).length > 16) {
+    return { ok: false, error: 'ext4 labels are at most 16 bytes.' };
+  }
   return { ok: true, label: value };
 }
 function quoteArg(arg) {
@@ -187,8 +268,25 @@ function previewCommand(argv) { return argv.map(quoteArg).join(' '); }
 
 function unmountSteps(dev) {
   const steps = [];
+  // Holder volumes first: unmount mounted mapper volumes, then lock LUKS
+  // containers, otherwise their mounts survive and formatting can never
+  // pass the mounted-device re-check.
+  for (const h of dev.holders || []) {
+    if ((h.mountpoints || []).filter(m => m !== '[SWAP]').length && isMapperPath(h.path)) {
+      steps.push({ kind: 'unmount', argv: ['udisksctl', 'unmount', '-b', h.path],
+        description: `Unmount ${h.path}` });
+    }
+  }
+  for (const h of dev.holders || []) {
+    if (h.type === 'crypt' && isPartitionPath(h.parentPath) &&
+        parentDiskPath(h.parentPath) === dev.path) {
+      steps.push({ kind: 'lock', argv: ['udisksctl', 'lock', '-b', h.parentPath],
+        description: `Lock encrypted volume on ${h.parentPath}` });
+    }
+  }
   for (const p of dev.partitions || []) {
-    if ((p.mountpoints || []).length && isPartitionPath(p.path)) {
+    if ((p.mountpoints || []).length && isPartitionPath(p.path) &&
+        parentDiskPath(p.path) === dev.path) {
       steps.push({ kind: 'unmount', argv: ['udisksctl', 'unmount', '-b', p.path],
         description: `Unmount ${p.path}` });
     }
@@ -227,14 +325,18 @@ function buildFormatSteps(dev, filesystem, label) {
       description: 'Verify the new filesystem and label' },
   ];
 }
-function buildBootableSteps(dev, isoPath) {
+function buildBootableSteps(dev, isoPath, isoSize = 0) {
+  const blocks = isoSize > 0 ? Math.ceil(isoSize / (4 * 1024 * 1024)) : 0;
   return [
     ...unmountSteps(dev),
     { kind: 'write', argv: ['pkexec', 'dd', `if=${isoPath}`, `of=${dev.path}`,
         'bs=4M', 'status=progress', 'conv=fsync'],
       description: 'Write the ISO image to the device (raw, byte for byte)' },
-    { kind: 'verify', argv: ['pkexec', 'dd', `if=${dev.path}`, 'bs=4M', 'status=none'],
-      description: 'Read the image back and compare its SHA-256 with the ISO' },
+    // iflag=direct: read-back must come from the media, not the page
+    // cache that still holds the just-written image.
+    { kind: 'verify', argv: ['pkexec', 'dd', `if=${dev.path}`, 'bs=4M', 'status=none',
+        'iflag=direct', ...(blocks ? [`count=${blocks}`] : [])],
+      description: 'Read the image back from the media and compare its SHA-256 with the ISO' },
   ];
 }
 function requiredTools(action, filesystem) {
@@ -282,6 +384,9 @@ function isForbiddenSystemPath(p) {
    fail verification. */
 function verifyFormatResult(dev, devicePath, filesystem, label) {
   const expectedFs = expectedFstype(filesystem);
+  if (dev && dev.partitionsTruncated) {
+    return { ok: false, error: 'Format verification failed: the partition list was truncated.' };
+  }
   const parts = (dev && dev.partitions) || [];
   if (parts.length !== 1) {
     return { ok: false, error: `Format verification failed: expected exactly 1 partition, found ${parts.length}.` };
@@ -294,10 +399,29 @@ function verifyFormatResult(dev, devicePath, filesystem, label) {
   if (part.fstype !== expectedFs) {
     return { ok: false, error: `Format verification failed: expected a ${expectedFs} filesystem on the first partition.` };
   }
-  if (!part.label || part.label.toLowerCase() !== String(label).toLowerCase()) {
+  if (dev && dev.sizeBytes > 0 &&
+      (!(part.sizeBytes >= dev.sizeBytes - 4 * 1024 * 1024) || part.sizeBytes > dev.sizeBytes)) {
+    return { ok: false, error: 'Format verification failed: the new partition does not span the device.' };
+  }
+  // FAT32 labels are stored uppercase; exFAT/ext4 preserve case exactly.
+  const labelOk = part.label && (filesystem === 'fat32'
+    ? part.label.toLowerCase() === String(label).toLowerCase()
+    : part.label === String(label));
+  if (!labelOk) {
     return { ok: false, error: `Format verification failed: label is "${part.label || ''}", expected "${label}".` };
   }
   return { ok: true };
+}
+/* The ISO must not live on the target device: unmounting then writing
+   over the source image destroys it mid-read and can never verify. */
+function isoOnDeviceMount(dev, isoPath) {
+  if (!dev || typeof isoPath !== 'string') return false;
+  for (const mount of deviceMountpoints(dev)) {
+    if (!mount || mount === '[SWAP]') continue;
+    const root = mount.replace(/\/+$/, '') || '/';
+    if (isoPath === root || isoPath.startsWith(root === '/' ? '/' : root + '/')) return true;
+  }
+  return false;
 }
 function healthNotes(dev) {
   const notes = [];
@@ -311,6 +435,7 @@ function healthNotes(dev) {
     ? `${mounted.length} partition(s) currently mounted.`
     : 'No partitions currently mounted.');
   if (!dev.serial) notes.push('The device does not report a serial number.');
+  if (dev.partitionsTruncated) notes.push(`Only the first ${MAX_PARTITIONS} partitions are shown.`);
   notes.push('USBForge does not read SMART data: most USB bridges do not expose it reliably.');
   return notes;
 }
@@ -319,9 +444,10 @@ module.exports = {
   DEVICE_RE, PARTITION_RE, SYSTEM_MOUNTS, FILESYSTEMS, MIN_DEVICE_BYTES,
   formatBytes, formatDateEnUS, sanitizeText, escHtml,
   isDevicePath, isPartitionPath, deviceName, partitionPath, parentDiskPath,
-  parseLsblk, parseProcMounts, systemDiskPaths, classifyDevice, classifyDevices,
+  parseLsblk, parseLsblkResult, parseProcMounts, MAX_DEVICES, MAX_PARTITIONS, systemDiskPaths, classifyDevice, classifyDevices,
   sameDeviceIdentity, validateLabel, quoteArg, previewCommand,
   unmountSteps, mkfsArgv, expectedFstype, buildFormatSteps, buildBootableSteps,
   requiredTools, isSha256Hex, checksumsEqual, parseDdProgress, isoHeaderInfo,
   healthNotes, isForbiddenSystemPath, FORBIDDEN_FILE_ROOTS, verifyFormatResult,
+  isSystemMount, isoOnDeviceMount, parseProcSwaps, isMapperPath, collectHolders,
 };

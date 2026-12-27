@@ -1,6 +1,6 @@
 # USBForge Guide
 
-By A.R.J. Official GitHub: https://github.com/ARJ-CODEX
+Official GitHub: https://github.com/ARJ-CODEX
 Project: https://github.com/ARJ-CODEX/usbforge
 
 ## Safety first — read this
@@ -36,7 +36,8 @@ removing the drive. Unmount only releases the filesystems.
 Choose an eligible device, a filesystem, and a label. FAT32 works almost
 everywhere but limits single files to 4 GB. exFAT suits large files and
 cross-platform use. ext4 is the native Linux choice and preserves Linux
-permissions. Review the exact command preview, type the device name, and
+permissions. Labels are limited to 11 characters for FAT32 and exFAT
+and 16 bytes for ext4. Review the exact command preview, type the device name, and
 confirm. The plan expires after two minutes and can be used only once.
 USBForge unmounts the drive, erases old signatures, creates one GPT
 partition, creates the filesystem, and verifies the result. Formatting
@@ -97,7 +98,7 @@ restore a normal partition.
 
 USBForge is a native Linux desktop application for Ubuntu and compatible
 distributions, delivered as AppImage and .deb. Builds are unsigned; verify
-downloads with the published SHA256SUMS file. Version 1.0.2. By A.R.J.
+downloads with the published SHA256SUMS file. Version 1.0.2.
 
 ## Closing the app and unsaved changes
 

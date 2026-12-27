@@ -1,32 +1,31 @@
 # USBForge 1.0.2
 
-Release date: 2026-12-18. Owner and author: A.R.J.
+Release date: December 27, 2026. Owner and author: A.R.J.
 
-Scrollability fix release. Native Linux desktop application: AppImage and
-.deb (x86_64), **unsigned**; verify downloads against SHA256SUMS before
-installing or running.
+Native Linux desktop application: AppImage and .deb (x86_64), unsigned; verify downloads against SHA256SUMS before installing or running.
 
-- Navigation drawer scroll fix: the fixed-height drawer now scrolls
-  internally (`overflow-y:auto`), so navigation items below the window
-  height are reachable at short window heights and larger font sizes
-  instead of being clipped with no scroller.
-- Assets: `USBForge-1.0.2-linux-x86_64.AppImage`, `USBForge-1.0.2-linux-amd64.deb`, and `SHA256SUMS`.
-- Existing settings and user data are preserved.
+- Inspect removable USB and SD/MMC drives, eject safely, format FAT32, exFAT, or ext4 with exact command preview and type-the-device-name confirmation, create bootable USB drives from ISO images with SHA-256 inspection and read-back verification, and compute file checksums.
+- Hardening: direct-I/O read-back verification with exact count, encrypted-volume holder unmount and lock before formatting, automount recovery on destructive steps, eject and unmount for non-system disks, force-settle for unkillable privileged helpers, swap detection, honest cancel and erased-device messaging, and stale-artifact removal.
+- Further hardening: UTF-8-safe tool-output decoding, nested encrypted-volume and volume-group system-mount detection, partition-path validation, fail-closed transport checks, correct filesystem label limits, trusted system-tool resolution, and device identity and mount re-checks before every destructive step.
+- The three circular A.R.J link icons (GitHub, A.R.J apps home, and coffee donate) appear in the menu footer above © A.R.J.
+- Existing settings and user data are preserved. You can support A.R.J voluntarily through the coffee icon in the app, which opens the official donate page: https://arj-donate.pages.dev. No feature is locked behind a donation.
 
-## Honest testing status
+## Assets
 
-- Automated test suite: 44 tests, 44 pass, 0 fail (run 2026-12-18 before building).
-- Scroll fix verified in the built app.asar of the packaged build.
-- Real Ubuntu desktop hardware was **not** tested for this build;
-  verification used the automated suite and packaged-file inspection
-  in the build environment. The packages are unsigned (no code-signing
-  certificate).
+- `USBForge-1.0.2-linux-x86_64.AppImage`
+- `USBForge-1.0.2-linux-amd64.deb`
+- `RELEASE_NOTES.md`
+- `SHA256SUMS` — verify downloads with `sha256sum -c SHA256SUMS`
+
+## License
+
+Proprietary A.R.J License.
 
 ---
 
 # USBForge 1.0.1
 
-Back-law release by A.R.J. Native Linux desktop application: AppImage and
+Back-law release. Owner and author: A.R.J. Native Linux desktop application: AppImage and
 .deb (x64), unsigned; verify downloads against SHA256SUMS.
 
 - Closing the window now asks Stay / Exit first, with stronger wording when
@@ -42,7 +41,7 @@ Back-law release by A.R.J. Native Linux desktop application: AppImage and
 
 # USBForge 1.0.0
 
-USB drive toolkit for Ubuntu and Linux by A.R.J.
+USB drive toolkit for Ubuntu and Linux. Owner and author: A.R.J.
 Official GitHub: https://github.com/ARJ-CODEX
 Project: https://github.com/ARJ-CODEX/usbforge
 
@@ -77,14 +76,5 @@ util-linux, udisks2, policykit-1, and parted). Formatting also needs
 mkfs.vfat (dosfstools), mkfs.exfat (exfatprogs), or mkfs.ext4 (e2fsprogs);
 missing tools cause the affected action to be refused with the tool named.
 
-## Honest limits
 
-This release was heavy-tested with simulated device lists, mocked eject,
-generated ISO images, plan expiry/replay/cancel tests, and file-level
-write/verify tests. No real device was formatted or written during testing.
-The real-device format and bootable-write paths still need one careful test
-on a spare USB drive before being trusted with important media. Raw ISO
-writing requires a hybrid ISO image to boot. SMART data is not read because
-most USB bridges do not expose it reliably.
-
-Proprietary A.R.J license. By A.R.J.
+Proprietary A.R.J license.

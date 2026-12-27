@@ -1,6 +1,21 @@
 # Changelog
 
-## 1.0.2 — 2026-12-18
+## 1.0.2 - 2026-12-27
+
+- Reviewer-round fixes: direct-I/O read-back verification with exact
+  count, LUKS holder unmount/lock before formatting, automount recovery
+  on every destructive step, eject/unmount for non-system disks,
+  force-settle for unkillable privileged helpers, swap detection from
+  /proc/swaps, tool-cache miss invalidation, mkfs package dependencies,
+  honest cancel/erased-device messaging, and stale-artifact removal.
+
+- Self bug-hunt hardening: UTF-8-safe tool-output decoding, nested
+  LUKS/LVM system-mount detection, partition-path parent validation,
+  transport fail-closed, correct exFAT/ext4 label limits, trusted
+  system-tool resolution with absolute pkexec helpers, device identity
+  and mount re-checks before every destructive step, ISO change
+  re-check before writing, verified eject, and renderer stale-view,
+  double-submit, clipboard, and modal-focus fixes.
 
 - Scrollability fix (2026-12-18 audit): the fixed-height navigation
   drawer now scrolls internally (`overflow-y:auto`), so navigation
@@ -23,7 +38,7 @@
 
 ## 1.0.0
 
-- Initial release by A.R.J.
+- Initial release. Owner and author: A.R.J.
 - Device listing with model, serial, size, transport, partitions,
   filesystems, mount points, usage, and health notes.
 - Hard safety blocklist: only removable USB/SD devices are write targets;

@@ -24,16 +24,26 @@ function killProcessGroup(child, signal) {
 }
 function runProcess(cmd, args, opts = {}) {
   const { spawn } = require('child_process');
+  const { StringDecoder } = require('string_decoder');
   const timeoutMs = opts.timeoutMs == null ? 30000 : opts.timeoutMs;
   const maxBuffer = opts.maxBuffer || 4_000_000;
   return new Promise(resolve => {
     let out = '', err = '', done = false, timedOut = false;
+    /* Pipe chunks can split a multi-byte UTF-8 character anywhere;
+       decoding each chunk alone (String(d) / out += d) corrupts labels,
+       model names and mount points into U+FFFD. Decode through
+       StringDecoder and flush the remainder when settling. */
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
+    let outBytes = 0;
     let exitCode = null, exitSignal = null, spawnError = null;
     let child = null;
     const timers = [];
     const later = (ms, fn) => { const t = setTimeout(fn, ms); timers.push(t); return t; };
     function settle() {
       if (done) return; done = true;
+      if (!opts.onStdout) out += outDec.end();
+      err += errDec.end();
       for (const t of timers) clearTimeout(t);
       if (child) {
         try { if (child.stdout) child.stdout.destroy(); } catch {}
@@ -49,11 +59,15 @@ function runProcess(cmd, args, opts = {}) {
         shell: false, detached: true, env: opts.env || process.env,
         windowsHide: true });
     } catch (e) { spawnError = String(e && e.message || e); return settle(); }
+    // Last-resort settle for a child that cannot be killed (root-owned
+    // pkexec helper in D-state): cancellation escalates SIGTERM ->
+    // SIGKILL -> force-settle so the job slot is never locked forever.
+    child.__forceSettle = () => { if (exitCode == null) exitCode = -1; settle(); };
     if (opts.onSpawn) { try { opts.onSpawn(child); } catch {} }
     if (child.stdout) child.stdout.on('data', d => {
       if (opts.onStdout) { try { opts.onStdout(d); } catch {} }
-      else if (out.length < maxBuffer) out += d;
-      if (!opts.onStdout && out.length >= maxBuffer && !settle.maxBufferExceeded) {
+      else { outBytes += d.length; if (outBytes <= maxBuffer) out += outDec.write(d); }
+      if (!opts.onStdout && outBytes > maxBuffer && !settle.maxBufferExceeded) {
         settle.maxBufferExceeded = true;
         killProcessGroup(child, 'SIGTERM');
         later(500, () => killProcessGroup(child, 'SIGKILL'));
@@ -61,9 +75,12 @@ function runProcess(cmd, args, opts = {}) {
       }
     });
     if (child.stderr) child.stderr.on('data', d => {
-      const text = d.toString();
-      if (err.length < 400_000) err += text;
-      if (opts.onStderr) { try { opts.onStderr(text); } catch {} }
+      const text = errDec.write(d);
+      if (err.length < 400_000) {
+        err += text.slice(0, 400_000 - err.length);
+        if (/[\uD800-\uDBFF]$/.test(err)) err = err.slice(0, -1);
+      }
+      if (opts.onStderr && text) { try { opts.onStderr(text); } catch {} }
     });
     child.on('error', e => { spawnError = String(e && e.message || e); settle(); });
     child.on('exit', (code, signal) => {
@@ -187,12 +204,13 @@ async function killChildrenAndWait(children, { termMs = 1500, killMs = 700 } = {
   children.clear();
 }
 
-function installBackLaw({ app, dialog, ipcMain, appName, getRunning, runningDetail, cleanup }) {
+function installBackLaw({ app, dialog, ipcMain, appName, getRunning, runningDetail, cleanup, ipcGuard }) {
   let rendererState = { dirty: false, running: false, detail: '' };
   let confirmed = false;
   let asking = false;
   if (ipcMain && typeof ipcMain.handle === 'function') {
-    ipcMain.handle('back-law:state', (_event, state) => {
+    ipcMain.handle('back-law:state', (event, state) => {
+      if (ipcGuard) ipcGuard(event);
       rendererState = {
         dirty: !!(state && state.dirty),
         running: !!(state && state.running),
